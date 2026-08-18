@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Starter CRM — массовое управление активностью точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.3
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов и график работы — с историей изменений и откатом. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      2.4
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа и сервисы доставки — с историей изменений и откатом. v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -260,6 +260,67 @@
     });
   }
 
+  // Вкладки «Сборка заказа» и «Сервисы доставки» — это не отдельные ресурсы,
+  // а поля основного объекта точки. Карточка точки сохраняет их через
+  // PUT /shop/{id} с фиксированным набором полей формы (SHOP_FORM_KEYS) —
+  // именно этот набор реально уходит на сервер при нажатии «Сохранить
+  // изменения», независимо от того, какая вкладка сейчас открыта (проверено
+  // эмпирически перехватом запроса). Поэтому при копировании отдельных полей
+  // нельзя просто отправить их одни — нужно сначала забрать ТЕКУЩИЙ полный
+  // набор этих полей у точки-получателя (buildShopFormBody), и поверх него
+  // подставить скопированные значения — иначе можно случайно затереть данные
+  // с других вкладок (контакты, активность, предзаказ и т.д.) их пустыми
+  // значениями.
+  const SHOP_FORM_KEYS = [
+    'legalTitle', 'street', 'legalAddress', 'phone', 'emergencyPhone',
+    'yandexDeliveryToken', 'telegramChatId', 'maxChatId',
+    'autoCallDelivery', 'kuperWalkingCourier', 'kuperMotoCourier', 'kuperAutoCourier',
+    'onlyCarsCourier', 'courierDelay', 'status', 'sendApplications', 'id', 'isMain',
+    'cityMainShop', 'canSetCityMainShop', 'delivery', 'whiteCabsKey',
+    'kuperClientId', 'kuperClientSecret', 'locationId', 'comment',
+    'retailCrmSite', 'retailCrmWarehouseCode', 'yandexTariff', 'isThermoBagNeeded',
+    'whiteCabsCourierType', 'autoCallDeliveryAllZones', 'cookingMinutes',
+    'isPreorderAvailable', 'closedShopPreorderEnabled', 'closedReason', 'preorderSlots',
+    'activeStatus', 'oneSyncClientId', 'oneSyncUserId', 'oneSyncClientSecret',
+    'oneSyncCostCenterId', 'oneSyncCourierType',
+  ];
+
+  // Поля вкладки «Сборка заказа»
+  const ORDER_ASSEMBLY_FIELDS = ['cookingMinutes'];
+
+  // Поля вкладки «Сервисы доставки». «comment» («Комментарий для курьера»)
+  // сюда намеренно НЕ включён — по прямому требованию: этот текст у каждой
+  // точки свой («как найти точку») и при массовом копировании не переносится.
+  const DELIVERY_SERVICES_FIELDS = [
+    'delivery', 'yandexDeliveryToken', 'yandexTariff', 'onlyCarsCourier', 'isThermoBagNeeded',
+    'courierDelay', 'autoCallDelivery', 'autoCallDeliveryAllZones', 'sendApplications',
+    'whiteCabsKey', 'locationId', 'whiteCabsCourierType',
+    'retailCrmSite', 'retailCrmWarehouseCode',
+    'kuperClientId', 'kuperClientSecret', 'kuperAutoCourier', 'kuperMotoCourier', 'kuperWalkingCourier',
+    'oneSyncClientId', 'oneSyncUserId', 'oneSyncClientSecret', 'oneSyncCostCenterId', 'oneSyncCourierType',
+  ];
+
+  async function fetchShopFull(id) {
+    const res = await fetch(`${API_BASE}/shop/${id}`, { credentials: 'include' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+
+  async function putShopFull(id, body) {
+    return fetch(`${API_BASE}/shop/${id}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  function buildShopFormBody(shop) {
+    const body = {};
+    SHOP_FORM_KEYS.forEach((k) => { body[k] = shop[k]; });
+    return body;
+  }
+
   // Параллельно, но с ограничением одновременных запросов, чтобы не
   // заддосить бэкенд при большом числе точек.
   async function mapWithConcurrency(items, limit, fn) {
@@ -304,10 +365,17 @@
   }
 
   // --- Типы массового действия ---
-  // Четыре независимых действия: обычная активность точки (закрытие/открытие),
-  // два "стопа" из панели управления загрузкой и график работы. У первых трёх —
-  // свой набор целевых значений для выпадающего списка внизу модалки; у графика
-  // вместо этого набора — выбор точки-источника (см. ACTIONS.schedule.isSchedule).
+  // Шесть независимых действий. У активности и обоих "стопов" — свой набор
+  // целевых значений для выпадающего списка внизу модалки (применяются ко
+  // всем отмеченным точкам одинаково). У графика работы, сборки заказа и
+  // сервисов доставки такого набора нет — вместо этого нужно выбрать
+  // КОНКРЕТНУЮ точку-источник, чьи значения будут скопированы на все
+  // отмеченные точки. Флаг isCopySource переключает рендер #bulk-act-target
+  // с обычного списка значений на выбор точки-источника (см.
+  // renderTargetOptions), а applyBulk по нему уходит в отдельную ветку логики
+  // копирования (applyScheduleBulk для графика, applyShopFieldsBulk — для
+  // остальных двух, они используют общий набор полей на точке, см.
+  // ORDER_ASSEMBLY_FIELDS / DELIVERY_SERVICES_FIELDS).
   const ACTIONS = {
     activity: {
       label: 'Активность точки',
@@ -331,15 +399,19 @@
         { value: 'unselect', label: 'Возобновить' },
       ],
     },
-    // У графика работы нет фиксированного набора "целевых значений" — вместо
-    // этого нужно выбрать КОНКРЕТНУЮ точку, чей сохранённый график будет
-    // скопирован на все отмеченные чекбоксами точки. isSchedule переключает
-    // рендер #bulk-act-target с обычного списка на выбор точки-источника
-    // (см. renderTargetOptions) и applyBulk — на отдельную ветку логики
-    // (см. applyScheduleBulk).
     schedule: {
       label: 'График работы',
-      isSchedule: true,
+      isCopySource: true,
+    },
+    order_assembly: {
+      label: 'Сборка заказа',
+      isCopySource: true,
+      copyFields: ORDER_ASSEMBLY_FIELDS,
+    },
+    delivery_services: {
+      label: 'Сервисы доставки',
+      isCopySource: true,
+      copyFields: DELIVERY_SERVICES_FIELDS,
     },
   };
 
@@ -416,6 +488,8 @@
               <option value="stop_delivery">СТОП Доставка</option>
               <option value="stop_orders">СТОП Приём заказов</option>
               <option value="schedule">График работы</option>
+              <option value="order_assembly">Сборка заказа</option>
+              <option value="delivery_services">Сервисы доставки</option>
             </select>
             <select id="bulk-act-target"></select>
             <button id="bulk-act-apply" disabled>Применить</button>
@@ -448,9 +522,9 @@
     const targetSelect = overlay.querySelector('#bulk-act-target');
     const prevValue = targetSelect.value; // сохраняем выбор при перерисовке (например, после ↻ Обновить)
 
-    if (ACTIONS[action].isSchedule) {
+    if (ACTIONS[action].isCopySource) {
       const sorted = [...shops].sort((a, b) => shopTitle(a).localeCompare(shopTitle(b), 'ru'));
-      targetSelect.innerHTML = '<option value="">— точка-источник графика —</option>' +
+      targetSelect.innerHTML = '<option value="">— точка-источник —</option>' +
         sorted.map(s => `<option value="${s.id}">${s.legalTitle || ('#' + s.id)}</option>`).join('');
     } else {
       targetSelect.innerHTML = ACTIONS[action].targets
@@ -692,7 +766,8 @@
     const action = overlay.querySelector('#bulk-act-action').value;
     const actionDef = ACTIONS[action];
 
-    if (actionDef.isSchedule) return applyScheduleBulk(ids);
+    if (action === 'schedule') return applyScheduleBulk(ids);
+    if (action === 'order_assembly' || action === 'delivery_services') return applyShopFieldsBulk(ids, action);
 
     const target = overlay.querySelector('#bulk-act-target').value;
     const targetLabel = actionDef.targets.find(t => t.value === target).label;
@@ -871,6 +946,106 @@
     overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
   }
 
+  // Копирование «Сборка заказа» / «Сервисы доставки»: механика та же, что и
+  // у графика (точка-источник + отмеченные точки-получатели), но данные —
+  // не отдельный ресурс, а подмножество полей основного объекта точки
+  // (см. SHOP_FORM_KEYS выше). Поэтому для каждого получателя перед PUT
+  // забираем его текущий полный набор этих полей (buildShopFormBody) и
+  // подставляем в него только нужное подмножество (actionDef.copyFields) —
+  // остальные вкладки точки-получателя остаются нетронутыми.
+  async function applyShopFieldsBulk(ids, actionKey) {
+    const actionDef = ACTIONS[actionKey];
+    const sourceSelect = overlay.querySelector('#bulk-act-target');
+    const sourceId = Number(sourceSelect.value);
+    if (!sourceId) { alert('Выберите точку-источник в списке справа от действия'); return; }
+
+    const targetIds = ids.filter(id => id !== sourceId);
+    if (!targetIds.length) {
+      alert('Среди отмеченных точек нет ни одной, отличной от источника');
+      return;
+    }
+
+    const sourceShop = shops.find(s => s.id === sourceId);
+    const sourceLabel = sourceShop ? (sourceShop.legalTitle || `#${sourceId}`) : String(sourceId);
+
+    if (!confirm(`Скопировать «${actionDef.label}» точки «${sourceLabel}» на ${targetIds.length} точек(и)?`)) return;
+
+    const log = overlay.querySelector('#bulk-act-log');
+    log.style.display = 'block';
+    log.innerHTML = '';
+    overlay.querySelector('#bulk-act-apply').disabled = true;
+
+    const addLine = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = text;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    };
+
+    let source;
+    try {
+      source = await fetchShopFull(sourceId);
+    } catch (e) {
+      addLine(`✗ Не удалось получить данные источника «${sourceLabel}»: ${e.message}`, 'bulk-log-err');
+      overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+      return;
+    }
+
+    const changedItems = [];
+
+    for (const id of targetIds) {
+      const shop = shops.find(s => s.id === id);
+      const name = shop ? (shop.legalTitle || `#${id} (без названия)`) : id;
+
+      try {
+        const before = await fetchShopFull(id);
+        const body = buildShopFormBody(before);
+        const prevSnapshot = {};
+        actionDef.copyFields.forEach((k) => {
+          prevSnapshot[k] = before[k];
+          body[k] = source[k];
+        });
+        await new Promise(r => setTimeout(r, 150)); // пауза между GET и PUT для одной точки, как и в patchStatus
+        const res = await putShopFull(id, body);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        addLine(`✓ ${name}`, 'bulk-log-ok');
+        changedItems.push({
+          id,
+          name,
+          prevValue: prevSnapshot, // прежние значения именно скопированных полей — для отката
+          prevLabel: 'прежние значения',
+        });
+      } catch (e) {
+        addLine(`✗ ${name}: ${e.message}`, 'bulk-log-err');
+      }
+      await new Promise(r => setTimeout(r, REQUEST_DELAY_MS));
+    }
+
+    if (changedItems.length) {
+      const history = loadHistory();
+      history.push({
+        ts: Date.now(),
+        kind: actionKey,
+        actionLabel: actionDef.label,
+        target: sourceId,
+        targetLabel: sourceLabel,
+        items: changedItems,
+        rolledBack: false,
+      });
+      saveHistory(history);
+    }
+
+    const done = document.createElement('div');
+    done.style.marginTop = '6px';
+    done.style.fontWeight = '600';
+    done.textContent = 'Готово. Обновляю список…';
+    log.appendChild(done);
+
+    await loadShops();
+    overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+  }
+
   function renderHistory() {
     const box = overlay.querySelector('#bulk-act-history');
     const history = loadHistory();
@@ -926,17 +1101,29 @@
     for (const item of batch.items) {
       const line = document.createElement('div');
       try {
-        // У графика прежнее значение — это целый объект расписания, а не
-        // строка из фиксированного набора targets, поэтому откат идёт через
-        // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
-        const res = batch.kind === 'schedule'
-          ? await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange)
-          : await applyAction(batch.kind, item.id, item.prevValue);
+        let res, okText;
+        if (batch.kind === 'schedule') {
+          // Прежнее значение — целый объект расписания, откат идёт через
+          // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
+          res = await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange);
+          okText = `✓ ${item.name} → график восстановлен`;
+        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services') {
+          // Прежние значения — подмножество полей объекта точки. Берём
+          // ТЕКУЩИЙ полный набор (мог измениться другими правками с момента
+          // копирования) и поверх него подставляем сохранённые старые
+          // значения только скопированных полей.
+          const current = await fetchShopFull(item.id);
+          const body = buildShopFormBody(current);
+          Object.assign(body, item.prevValue);
+          res = await putShopFull(item.id, body);
+          okText = `✓ ${item.name} → прежние значения восстановлены`;
+        } else {
+          res = await applyAction(batch.kind, item.id, item.prevValue);
+          okText = `✓ ${item.name} → «${item.prevLabel}»`;
+        }
         if (!res.ok) throw new Error('HTTP ' + res.status);
         line.className = 'bulk-log-ok';
-        line.textContent = batch.kind === 'schedule'
-          ? `✓ ${item.name} → график восстановлен`
-          : `✓ ${item.name} → «${item.prevLabel}»`;
+        line.textContent = okText;
       } catch (e) {
         line.className = 'bulk-log-err';
         line.textContent = `✗ ${item.name}: ${e.message}`;
