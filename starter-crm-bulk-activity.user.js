@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Starter CRM — массовое управление активностью точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.2
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка и СТОП Приём заказов — с историей изменений и откатом. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      2.3
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов и график работы — с историей изменений и откатом. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -191,7 +191,7 @@
     const fab = document.createElement('button');
     fab.id = 'bulk-act-fab';
     fab.type = 'button';
-    fab.textContent = '⚡ Массовая активность';
+    fab.textContent = '⚡ Массовые изменения';
     fab.addEventListener('click', openModal);
     wrap.appendChild(fab);
     row.appendChild(wrap);
@@ -235,6 +235,29 @@
     } catch (e) {
       return { stopDelivery: null, stopOrders: null };
     }
+  }
+
+  // График работы точки. Формат ровно тот, что отдаёт и принимает сама CRM
+  // (проверено эмпирически): GET возвращает { isClosed, schedule: { default,
+  // indoor, pickup, courier } }, PATCH принимает то же самое обратно —
+  // включая одинаковую вложенность и формат времени с секундами, так что
+  // снимок из GET можно отправлять в PATCH без какой-либо трансформации.
+  // isClosed относится к статусу "временно закрыта" и НЕ является частью
+  // самого графика — при копировании графика на другую точку он намеренно
+  // не трогается (берём isClosed целевой точки, а не источника).
+  async function fetchShopSchedule(id) {
+    const res = await fetch(`${API_BASE}/shop/${id}/schedule`, { credentials: 'include' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return res.json();
+  }
+
+  async function patchShopSchedule(id, schedule, isClosed) {
+    return fetch(`${API_BASE}/shop/${id}/schedule`, {
+      method: 'PATCH',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ schedule, isClosed }),
+    });
   }
 
   // Параллельно, но с ограничением одновременных запросов, чтобы не
@@ -281,9 +304,10 @@
   }
 
   // --- Типы массового действия ---
-  // Три независимых действия: обычная активность точки (закрытие/открытие)
-  // и два "стопа" из панели управления загрузкой. У каждого свой набор
-  // целевых значений для выпадающего списка внизу модалки.
+  // Четыре независимых действия: обычная активность точки (закрытие/открытие),
+  // два "стопа" из панели управления загрузкой и график работы. У первых трёх —
+  // свой набор целевых значений для выпадающего списка внизу модалки; у графика
+  // вместо этого набора — выбор точки-источника (см. ACTIONS.schedule.isSchedule).
   const ACTIONS = {
     activity: {
       label: 'Активность точки',
@@ -306,6 +330,16 @@
         { value: 'select', label: 'Остановить' },
         { value: 'unselect', label: 'Возобновить' },
       ],
+    },
+    // У графика работы нет фиксированного набора "целевых значений" — вместо
+    // этого нужно выбрать КОНКРЕТНУЮ точку, чей сохранённый график будет
+    // скопирован на все отмеченные чекбоксами точки. isSchedule переключает
+    // рендер #bulk-act-target с обычного списка на выбор точки-источника
+    // (см. renderTargetOptions) и applyBulk — на отдельную ветку логики
+    // (см. applyScheduleBulk).
+    schedule: {
+      label: 'График работы',
+      isSchedule: true,
     },
   };
 
@@ -381,6 +415,7 @@
               <option value="activity">Активность точки</option>
               <option value="stop_delivery">СТОП Доставка</option>
               <option value="stop_orders">СТОП Приём заказов</option>
+              <option value="schedule">График работы</option>
             </select>
             <select id="bulk-act-target"></select>
             <button id="bulk-act-apply" disabled>Применить</button>
@@ -411,9 +446,19 @@
   function renderTargetOptions() {
     const action = overlay.querySelector('#bulk-act-action').value;
     const targetSelect = overlay.querySelector('#bulk-act-target');
-    targetSelect.innerHTML = ACTIONS[action].targets
-      .map(t => `<option value="${t.value}">${t.label}</option>`)
-      .join('');
+    const prevValue = targetSelect.value; // сохраняем выбор при перерисовке (например, после ↻ Обновить)
+
+    if (ACTIONS[action].isSchedule) {
+      const sorted = [...shops].sort((a, b) => shopTitle(a).localeCompare(shopTitle(b), 'ru'));
+      targetSelect.innerHTML = '<option value="">— точка-источник графика —</option>' +
+        sorted.map(s => `<option value="${s.id}">${s.legalTitle || ('#' + s.id)}</option>`).join('');
+    } else {
+      targetSelect.innerHTML = ACTIONS[action].targets
+        .map(t => `<option value="${t.value}">${t.label}</option>`)
+        .join('');
+    }
+
+    if ([...targetSelect.options].some(o => o.value === prevValue)) targetSelect.value = prevValue;
   }
 
   function closeModal() {
@@ -462,6 +507,7 @@
     });
 
     renderList();
+    renderTargetOptions(); // список точек мог измениться/появиться — обновляем и селектор источника графика
   }
 
   function renderList() {
@@ -644,8 +690,11 @@
   async function applyBulk() {
     const ids = getSelectedIds();
     const action = overlay.querySelector('#bulk-act-action').value;
-    const target = overlay.querySelector('#bulk-act-target').value;
     const actionDef = ACTIONS[action];
+
+    if (actionDef.isSchedule) return applyScheduleBulk(ids);
+
+    const target = overlay.querySelector('#bulk-act-target').value;
     const targetLabel = actionDef.targets.find(t => t.value === target).label;
 
     if (!confirm(`${targetLabel} — «${actionDef.label}» для ${ids.length} точек(и)?`)) return;
@@ -725,6 +774,103 @@
     overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
   }
 
+  // Копирование графика работы: в отличие от остальных действий, здесь нет
+  // единого "целевого значения" — есть точка-источник (#bulk-act-target) и
+  // набор точек-получателей (отмеченные чекбоксы). Если источник оказался
+  // среди отмеченных точек, он просто пропускается как получатель (копировать
+  // график точки саму на себя бессмысленно, но и ошибкой это не считаем).
+  //
+  // Для каждой точки-получателя перед PATCH делаем отдельный GET, чтобы:
+  //  а) сохранить её isClosed ("временно закрыта") нетронутым — копируется
+  //     только расписание, а не статус закрытия;
+  //  б) сохранить её прежний график в истории для отката.
+  async function applyScheduleBulk(ids) {
+    const sourceSelect = overlay.querySelector('#bulk-act-target');
+    const sourceId = Number(sourceSelect.value);
+    if (!sourceId) { alert('Выберите точку-источник графика в списке справа от действия'); return; }
+
+    const targetIds = ids.filter(id => id !== sourceId);
+    if (!targetIds.length) {
+      alert('Среди отмеченных точек нет ни одной, отличной от источника графика');
+      return;
+    }
+
+    const sourceShop = shops.find(s => s.id === sourceId);
+    const sourceLabel = sourceShop ? (sourceShop.legalTitle || `#${sourceId}`) : String(sourceId);
+
+    if (!confirm(`Скопировать сохранённый график точки «${sourceLabel}» на ${targetIds.length} точек(и)?`)) return;
+
+    const log = overlay.querySelector('#bulk-act-log');
+    log.style.display = 'block';
+    log.innerHTML = '';
+    overlay.querySelector('#bulk-act-apply').disabled = true;
+
+    const addLine = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = text;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    };
+
+    let source;
+    try {
+      source = await fetchShopSchedule(sourceId);
+    } catch (e) {
+      addLine(`✗ Не удалось получить график источника «${sourceLabel}»: ${e.message}`, 'bulk-log-err');
+      overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+      return;
+    }
+
+    const changedItems = [];
+
+    for (const id of targetIds) {
+      const shop = shops.find(s => s.id === id);
+      const name = shop ? (shop.legalTitle || `#${id} (без названия)`) : id;
+
+      try {
+        const before = await fetchShopSchedule(id);
+        await new Promise(r => setTimeout(r, 150)); // пауза между GET и PATCH для одной точки, как и в patchStatus
+        const res = await patchShopSchedule(id, source.schedule, before.isClosed);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        addLine(`✓ ${name}`, 'bulk-log-ok');
+        changedItems.push({
+          id,
+          name,
+          prevValue: before.schedule,       // полный снимок графика точки до изменения — нужен для отката
+          prevLabel: 'прежний график',
+          isClosedAtChange: before.isClosed, // чтобы при откате тоже не трогать статус "временно закрыта"
+        });
+      } catch (e) {
+        addLine(`✗ ${name}: ${e.message}`, 'bulk-log-err');
+      }
+      await new Promise(r => setTimeout(r, REQUEST_DELAY_MS));
+    }
+
+    if (changedItems.length) {
+      const history = loadHistory();
+      history.push({
+        ts: Date.now(),
+        kind: 'schedule',
+        actionLabel: ACTIONS.schedule.label,
+        target: sourceId,
+        targetLabel: sourceLabel,
+        items: changedItems,
+        rolledBack: false,
+      });
+      saveHistory(history);
+    }
+
+    const done = document.createElement('div');
+    done.style.marginTop = '6px';
+    done.style.fontWeight = '600';
+    done.textContent = 'Готово. Обновляю список…';
+    log.appendChild(done);
+
+    await loadShops();
+    overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+  }
+
   function renderHistory() {
     const box = overlay.querySelector('#bulk-act-history');
     const history = loadHistory();
@@ -780,10 +926,17 @@
     for (const item of batch.items) {
       const line = document.createElement('div');
       try {
-        const res = await applyAction(batch.kind, item.id, item.prevValue);
+        // У графика прежнее значение — это целый объект расписания, а не
+        // строка из фиксированного набора targets, поэтому откат идёт через
+        // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
+        const res = batch.kind === 'schedule'
+          ? await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange)
+          : await applyAction(batch.kind, item.id, item.prevValue);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         line.className = 'bulk-log-ok';
-        line.textContent = `✓ ${item.name} → «${item.prevLabel}»`;
+        line.textContent = batch.kind === 'schedule'
+          ? `✓ ${item.name} → график восстановлен`
+          : `✓ ${item.name} → «${item.prevLabel}»`;
       } catch (e) {
         line.className = 'bulk-log-err';
         line.textContent = `✗ ${item.name}: ${e.message}`;
