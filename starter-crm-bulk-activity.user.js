@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Starter CRM — массовое управление активностью точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.4
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа и сервисы доставки — с историей изменений и откатом. v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      2.5
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки и время поиска курьера — с историей изменений и откатом. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -107,6 +107,7 @@
       align-items: center; gap: 10px; flex-wrap: wrap;
     }
     #bulk-act-footer select { padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; }
+    #bulk-act-footer input[type=number] { width: 150px; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; }
     #bulk-act-apply {
       background: #1a73e8; color: #fff; border: none; border-radius: 6px;
       padding: 9px 16px; cursor: pointer; font-weight: 600;
@@ -413,6 +414,14 @@
       isCopySource: true,
       copyFields: DELIVERY_SERVICES_FIELDS,
     },
+    // «Через сколько минут искать курьера» (вкладка «Сервисы доставки»).
+    // Значение вводится числом вручную (#bulk-act-number), а не выбирается из
+    // списка; пустое поле = очистить (тогда CRM ищет курьера через время
+    // готовки). См. renderTargetOptions / applyCourierDelayBulk.
+    courier_delay: {
+      label: 'Время поиска курьера',
+      isNumber: true,
+    },
   };
 
   const ACTIVITY_TARGET_LABELS = {
@@ -490,8 +499,10 @@
               <option value="schedule">График работы</option>
               <option value="order_assembly">Сборка заказа</option>
               <option value="delivery_services">Сервисы доставки</option>
+              <option value="courier_delay">Время поиска курьера</option>
             </select>
             <select id="bulk-act-target"></select>
+            <input type="number" id="bulk-act-number" min="0" step="1" placeholder="мин (пусто = очистить)" style="display:none">
             <button id="bulk-act-apply" disabled>Применить</button>
           </div>
         </div>
@@ -521,6 +532,13 @@
     const action = overlay.querySelector('#bulk-act-action').value;
     const targetSelect = overlay.querySelector('#bulk-act-target');
     const prevValue = targetSelect.value; // сохраняем выбор при перерисовке (например, после ↻ Обновить)
+
+    // Для числового действия вместо выпадающего списка показываем поле ввода
+    const numberInput = overlay.querySelector('#bulk-act-number');
+    const isNumber = !!ACTIONS[action].isNumber;
+    targetSelect.style.display = isNumber ? 'none' : '';
+    numberInput.style.display = isNumber ? '' : 'none';
+    if (isNumber) return;
 
     if (ACTIONS[action].isCopySource) {
       const sorted = [...shops].sort((a, b) => shopTitle(a).localeCompare(shopTitle(b), 'ru'));
@@ -768,6 +786,7 @@
 
     if (action === 'schedule') return applyScheduleBulk(ids);
     if (action === 'order_assembly' || action === 'delivery_services') return applyShopFieldsBulk(ids, action);
+    if (action === 'courier_delay') return applyCourierDelayBulk(ids);
 
     const target = overlay.querySelector('#bulk-act-target').value;
     const targetLabel = actionDef.targets.find(t => t.value === target).label;
@@ -1046,6 +1065,90 @@
     overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
   }
 
+  // Массовая установка «Через сколько минут искать курьера». Значение одно
+  // на все отмеченные точки. Поле хранится в основном объекте точки, поэтому
+  // схема та же, что у applyShopFieldsBulk: забираем текущий набор полей
+  // формы получателя, меняем только courierDelay и отправляем PUT.
+  // Точки, у которых уже стоит это значение, пропускаем (без лишней записи).
+  async function applyCourierDelayBulk(ids) {
+    const raw = overlay.querySelector('#bulk-act-number').value.trim();
+    let value = null; // пусто = очистить поле
+    if (raw !== '') {
+      value = Number(raw);
+      if (!Number.isInteger(value) || value < 0) { alert('Введите целое число минут (0 или больше) либо оставьте поле пустым'); return; }
+    }
+    const valueLabel = value === null ? 'не задано' : `${value} мин`;
+
+    if (!confirm(`Установить «Через сколько минут искать курьера» = ${valueLabel} для ${ids.length} точек(и)?`)) return;
+
+    const log = overlay.querySelector('#bulk-act-log');
+    log.style.display = 'block';
+    log.innerHTML = '';
+    overlay.querySelector('#bulk-act-apply').disabled = true;
+
+    const addLine = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = text;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    };
+
+    const changedItems = [];
+
+    for (const id of ids) {
+      const shop = shops.find(s => s.id === id);
+      const name = shop ? (shop.legalTitle || `#${id} (без названия)`) : id;
+
+      try {
+        const before = await fetchShopFull(id);
+        const prev = before.courierDelay === undefined ? null : before.courierDelay;
+        if (prev === value) {
+          addLine(`= ${name}: уже ${valueLabel}`, 'bulk-log-ok');
+          continue;
+        }
+        const body = buildShopFormBody(before);
+        body.courierDelay = value;
+        await new Promise(r => setTimeout(r, 150)); // пауза между GET и PUT для одной точки
+        const res = await putShopFull(id, body);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        addLine(`✓ ${name}`, 'bulk-log-ok');
+        changedItems.push({
+          id,
+          name,
+          prevValue: { courierDelay: prev }, // для отката (тот же формат, что у applyShopFieldsBulk)
+          prevLabel: prev === null ? 'не задано' : `${prev} мин`,
+        });
+      } catch (e) {
+        addLine(`✗ ${name}: ${e.message}`, 'bulk-log-err');
+      }
+      await new Promise(r => setTimeout(r, REQUEST_DELAY_MS));
+    }
+
+    if (changedItems.length) {
+      const history = loadHistory();
+      history.push({
+        ts: Date.now(),
+        kind: 'courier_delay',
+        actionLabel: ACTIONS.courier_delay.label,
+        target: value,
+        targetLabel: valueLabel,
+        items: changedItems,
+        rolledBack: false,
+      });
+      saveHistory(history);
+    }
+
+    const done = document.createElement('div');
+    done.style.marginTop = '6px';
+    done.style.fontWeight = '600';
+    done.textContent = 'Готово. Обновляю список…';
+    log.appendChild(done);
+
+    await loadShops();
+    overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+  }
+
   function renderHistory() {
     const box = overlay.querySelector('#bulk-act-history');
     const history = loadHistory();
@@ -1107,7 +1210,7 @@
           // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
           res = await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange);
           okText = `✓ ${item.name} → график восстановлен`;
-        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services') {
+        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services' || batch.kind === 'courier_delay') {
           // Прежние значения — подмножество полей объекта точки. Берём
           // ТЕКУЩИЙ полный набор (мог измениться другими правками с момента
           // копирования) и поверх него подставляем сохранённые старые
