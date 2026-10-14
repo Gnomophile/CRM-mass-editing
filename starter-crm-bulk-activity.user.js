@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Starter CRM — массовое управление активностью точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.5
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки и время поиска курьера — с историей изменений и откатом. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      2.6
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки, время поиска курьера и автовызов курьера — с историей изменений и откатом. v2.6: добавлено массовое включение/выключение «Автовызов курьера» (только для точек с Яндекс Доставкой, OneSync или Купером; можно ограничить одним сервисом; при включении зоны автовызова ставятся «Во всех»), статус автовызова виден в списке точек. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -301,6 +301,24 @@
     'oneSyncClientId', 'oneSyncUserId', 'oneSyncClientSecret', 'oneSyncCostCenterId', 'oneSyncCourierType',
   ];
 
+  // «Автовызов курьера» — одно поле точки (autoCallDelivery), но переключатель
+  // в карточке показывается только для этих сервисов доставки (поле delivery).
+  // У White Cabs, RetailCRM и «Нет» автовызова нет — такие точки пропускаем,
+  // иначе в базе поменяется значение, которое в CRM нигде не видно.
+  const AUTO_CALL_SERVICES = {
+    yandex: 'Яндекс Доставка',
+    one_sync: 'OneSync',
+    kuper: 'Купер',
+  };
+  const OTHER_SERVICE_LABELS = {
+    white_cabs: 'White Cabs',
+    retail_crm: 'RetailCRM',
+  };
+
+  function deliveryServiceLabel(delivery) {
+    return AUTO_CALL_SERVICES[delivery] || OTHER_SERVICE_LABELS[delivery] || (delivery ? delivery : 'Нет');
+  }
+
   async function fetchShopFull(id) {
     const res = await fetch(`${API_BASE}/shop/${id}`, { credentials: 'include' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -347,6 +365,19 @@
     if (state === true) return `<span class="bulk-act-badge bulk-badge-stop" title="${label}: остановлено">${label}: СТОП</span>`;
     if (state === false) return `<span class="bulk-act-badge bulk-badge-ok" title="${label}: работает">${label}: ОК</span>`;
     return `<span class="bulk-act-badge bulk-badge-unknown" title="${label}: не удалось определить">${label}: —</span>`;
+  }
+
+  function autoCallBadgeHtml(shop) {
+    const service = deliveryServiceLabel(shop.delivery);
+    if (!AUTO_CALL_SERVICES[shop.delivery]) {
+      return `<span class="bulk-act-badge bulk-badge-unknown" title="Сервис доставки: ${service} — автовызова нет">Автовызов: —</span>`;
+    }
+    if (shop.autoCallDelivery && !shop.autoCallDeliveryAllZones) {
+      return `<span class="bulk-act-badge bulk-badge-ok" title="${service}: автовызов включён в выбранных зонах">Автовызов: вкл (зоны)</span>`;
+    }
+    return shop.autoCallDelivery
+      ? `<span class="bulk-act-badge bulk-badge-ok" title="${service}: автовызов включён во всех зонах">Автовызов: вкл</span>`
+      : `<span class="bulk-act-badge bulk-badge-off" title="${service}: автовызов выключен">Автовызов: выкл</span>`;
   }
 
   // city у точки приходит объектом { name, country }, а не строкой
@@ -421,6 +452,17 @@
     courier_delay: {
       label: 'Время поиска курьера',
       isNumber: true,
+    },
+    // «Автовызов курьера» (вкладка «Сервисы доставки»). Дополнительно можно
+    // выбрать, к точкам какого сервиса применять (#bulk-act-service) — точки
+    // с другим сервисом или без автовызова пропускаются. См. applyAutoCallBulk.
+    auto_call: {
+      label: 'Автовызов курьера',
+      hasServiceFilter: true,
+      targets: [
+        { value: 'on', label: 'Включить' },
+        { value: 'off', label: 'Выключить' },
+      ],
     },
   };
 
@@ -500,6 +542,11 @@
               <option value="order_assembly">Сборка заказа</option>
               <option value="delivery_services">Сервисы доставки</option>
               <option value="courier_delay">Время поиска курьера</option>
+              <option value="auto_call">Автовызов курьера</option>
+            </select>
+            <select id="bulk-act-service" style="display:none" title="К точкам какого сервиса доставки применять">
+              <option value="">Все сервисы с автовызовом</option>
+              ${Object.entries(AUTO_CALL_SERVICES).map(([v, l]) => `<option value="${v}">Только ${l}</option>`).join('')}
             </select>
             <select id="bulk-act-target"></select>
             <input type="number" id="bulk-act-number" min="0" step="1" placeholder="мин (пусто = очистить)" style="display:none">
@@ -538,6 +585,7 @@
     const isNumber = !!ACTIONS[action].isNumber;
     targetSelect.style.display = isNumber ? 'none' : '';
     numberInput.style.display = isNumber ? '' : 'none';
+    overlay.querySelector('#bulk-act-service').style.display = ACTIONS[action].hasServiceFilter ? '' : 'none';
     if (isNumber) return;
 
     if (ACTIONS[action].isCopySource) {
@@ -630,6 +678,7 @@
             <span class="bulk-act-badge ${st.cls}">${st.text}</span>
             ${stopBadgeHtml('Дост.', s.stopDelivery)}
             ${stopBadgeHtml('Приём', s.stopOrders)}
+            ${autoCallBadgeHtml(s)}
             <button type="button" class="bulk-act-hist-btn" title="История изменений этой точки (общая для всех, из CRM)">🕘</button>
           </div>
           <div class="bulk-act-row-history"></div>
@@ -787,6 +836,7 @@
     if (action === 'schedule') return applyScheduleBulk(ids);
     if (action === 'order_assembly' || action === 'delivery_services') return applyShopFieldsBulk(ids, action);
     if (action === 'courier_delay') return applyCourierDelayBulk(ids);
+    if (action === 'auto_call') return applyAutoCallBulk(ids);
 
     const target = overlay.querySelector('#bulk-act-target').value;
     const targetLabel = actionDef.targets.find(t => t.value === target).label;
@@ -1149,6 +1199,110 @@
     overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
   }
 
+  // Массовое включение/выключение «Автовызов курьера». Схема как у
+  // applyCourierDelayBulk (GET полного объекта → PUT с одним изменённым полем),
+  // но сервис доставки проверяется по свежим данным точки: если у неё сервис
+  // без автовызова или не тот, что выбран в фильтре, — точка пропускается.
+  // При включении зоны автовызова переводятся на «Во всех»
+  // (autoCallDeliveryAllZones = true), при выключении — не трогаются.
+  async function applyAutoCallBulk(ids) {
+    const target = overlay.querySelector('#bulk-act-target').value;
+    const value = target === 'on';
+    const serviceFilter = overlay.querySelector('#bulk-act-service').value; // '' = все сервисы с автовызовом
+    const actionLabel = ACTIONS.auto_call.label;
+    const valueLabel = value ? 'включён' : 'выключен';
+    const scopeLabel = serviceFilter ? `только ${AUTO_CALL_SERVICES[serviceFilter]}` : 'все сервисы с автовызовом';
+    const targetLabel = `${valueLabel} (${scopeLabel})`;
+
+    if (!confirm(`${value ? 'Включить' : 'Выключить'} «${actionLabel}» для ${ids.length} точек(и)? Сервисы: ${scopeLabel}. Точки с другим сервисом доставки будут пропущены.`)) return;
+
+    const log = overlay.querySelector('#bulk-act-log');
+    log.style.display = 'block';
+    log.innerHTML = '';
+    overlay.querySelector('#bulk-act-apply').disabled = true;
+
+    const addLine = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = text;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    };
+
+    const changedItems = [];
+    let skipped = 0;
+
+    for (const id of ids) {
+      const shop = shops.find(s => s.id === id);
+      const name = shop ? (shop.legalTitle || `#${id} (без названия)`) : id;
+
+      try {
+        const before = await fetchShopFull(id);
+        const service = deliveryServiceLabel(before.delivery);
+        if (!AUTO_CALL_SERVICES[before.delivery]) {
+          addLine(`— ${name}: пропущена, сервис «${service}» без автовызова`, 'bulk-log-err');
+          skipped++;
+          continue;
+        }
+        if (serviceFilter && before.delivery !== serviceFilter) {
+          addLine(`— ${name}: пропущена, сервис «${service}»`, 'bulk-log-err');
+          skipped++;
+          continue;
+        }
+        const prev = !!before.autoCallDelivery;
+        const prevAllZones = !!before.autoCallDeliveryAllZones;
+        if (prev === value) {
+          // Уже включённый автовызов с выбранными зонами не трогаем —
+          // зоны могли выбрать для этой точки намеренно.
+          const zonesNote = value && !prevAllZones ? ', в выбранных зонах' : '';
+          addLine(`= ${name}: уже ${valueLabel}${zonesNote} (${service})`, 'bulk-log-ok');
+          continue;
+        }
+        const body = buildShopFormBody(before);
+        body.autoCallDelivery = value;
+        // При включении CRM по умолчанию ставит «Выбрать» зоны, а зоны у
+        // каждой точки свои — для массового включения переводим на «Во всех».
+        if (value) body.autoCallDeliveryAllZones = true;
+        await new Promise(r => setTimeout(r, 150)); // пауза между GET и PUT для одной точки
+        const res = await putShopFull(id, body);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        addLine(`✓ ${name} (${service})`, 'bulk-log-ok');
+        changedItems.push({
+          id,
+          name,
+          prevValue: { autoCallDelivery: prev, autoCallDeliveryAllZones: before.autoCallDeliveryAllZones }, // для отката (тот же формат, что у applyShopFieldsBulk)
+          prevLabel: prev ? 'включён' : 'выключен',
+        });
+      } catch (e) {
+        addLine(`✗ ${name}: ${e.message}`, 'bulk-log-err');
+      }
+      await new Promise(r => setTimeout(r, REQUEST_DELAY_MS));
+    }
+
+    if (changedItems.length) {
+      const history = loadHistory();
+      history.push({
+        ts: Date.now(),
+        kind: 'auto_call',
+        actionLabel,
+        target: value,
+        targetLabel,
+        items: changedItems,
+        rolledBack: false,
+      });
+      saveHistory(history);
+    }
+
+    const done = document.createElement('div');
+    done.style.marginTop = '6px';
+    done.style.fontWeight = '600';
+    done.textContent = `Готово${skipped ? `, пропущено: ${skipped}` : ''}. Обновляю список…`;
+    log.appendChild(done);
+
+    await loadShops();
+    overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+  }
+
   function renderHistory() {
     const box = overlay.querySelector('#bulk-act-history');
     const history = loadHistory();
@@ -1210,7 +1364,7 @@
           // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
           res = await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange);
           okText = `✓ ${item.name} → график восстановлен`;
-        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services' || batch.kind === 'courier_delay') {
+        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services' || batch.kind === 'courier_delay' || batch.kind === 'auto_call') {
           // Прежние значения — подмножество полей объекта точки. Берём
           // ТЕКУЩИЙ полный набор (мог измениться другими правками с момента
           // копирования) и поверх него подставляем сохранённые старые
