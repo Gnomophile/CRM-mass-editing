@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Starter CRM — массовое управление активностью точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.6
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки, время поиска курьера и автовызов курьера — с историей изменений и откатом. v2.6: добавлено массовое включение/выключение «Автовызов курьера» (только для точек с Яндекс Доставкой, OneSync или Купером; можно ограничить одним сервисом; при включении зоны автовызова ставятся «Во всех»), статус автовызова виден в списке точек. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      2.7
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки, время поиска курьера и автовызов курьера — с историей изменений и откатом. v2.7: исправлены СТОП Доставка и СТОП Приём заказов — id операций теперь определяются по названиям на лету и кэшируются на проект (в разных проектах они разные; из-за хардкода в чужом проекте статусы СТОП не определялись, а применение падало с HTTP 400 «Не найден режим работы»), ошибки загрузки статусов больше не скрываются. v2.6: добавлено массовое включение/выключение «Автовызов курьера» (только для точек с Яндекс Доставкой, OneSync или Купером; можно ограничить одним сервисом; при включении зоны автовызова ставятся «Во всех»), статус автовызова виден в списке точек. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -24,13 +24,97 @@
   if (!PROJECT) return;
 
   // ID операций "СТОП Доставка" / "СТОП Приём заказов" в панели управления
-  // загрузкой (/admin/shops-management/time-management?shop=ID). Проверено:
-  // ID одинаковый для всех точек проекта (это конфигурация уровня проекта,
-  // а не конкретной точки) — можно захардкодить один раз.
-  const OPERATION_IDS = {
-    stop_delivery: 'ea51ff13-6f35-4561-87e5-5e9301dda005',
-    stop_orders: 'fb696d61-0a30-4ed6-87d2-fe00a0a95442',
+  // загрузкой (/admin/shops-management/time-management?shop=ID).
+  //
+  // ВАЖНО: id — это конфигурация ПРОЕКТА, в каждом проекте свои UUID.
+  // В shaurmafood (10.12.2026) они оказались другими, чем в проекте, где
+  // скрипт писался, из-за чего:
+  //   - ни одна точка не показывала статус СТОП (бейджи «—», см.
+  //     fetchShopOperations — операция не находилась в списке);
+  //   - применение «СТОП Приём заказов» падало с HTTP 400 и кодом
+  //     operation_mode_not_found («Не найден режим работы»).
+  // Поэтому id больше не захардкожены: они вытаскиваются из ответа
+  // operation_groups по названию операции и кэшируются в GM-хранилище
+  // отдельно для каждого проекта (ключ содержит название проекта).
+  const STOP_OPERATION_TITLES = {
+    // Сравнение идёт по normalizeOpTitle(): нижний регистр, «ё» → «е»,
+    // схлопнутые пробелы — поэтому здесь тоже без «ё».
+    stop_delivery: 'стоп доставка',
+    stop_orders: 'стоп прием заказов',
   };
+
+  const OP_IDS_KEY = `bulk-act-opids-${PROJECT}`;
+
+  // Текущие id операций проекта; null — ещё не определены.
+  let operationIds = { stop_delivery: null, stop_orders: null };
+
+  function normalizeOpTitle(title) {
+    return String(title || '').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
+  }
+
+  function readCachedOperationIds() {
+    try {
+      const raw = GM_getValue(OP_IDS_KEY, '');
+      if (!raw) return null;
+      const ids = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (ids && ids.stop_delivery && ids.stop_orders) return ids;
+    } catch (e) {
+      // битый кэш — просто перезапросим id
+    }
+    return null;
+  }
+
+  function saveCachedOperationIds(ids) {
+    try {
+      GM_setValue(OP_IDS_KEY, JSON.stringify(ids));
+    } catch (e) {
+      // если хранилище недоступно — не страшно, определим id заново при следующем открытии
+    }
+  }
+
+  // Ищем операции по названию во ВСЕХ группах: группа «СТОП» в разных
+  // проектах может называться по-разному (в shaurmafood у неё title === null,
+  // в других проектах — своё название).
+  function extractOperationIdsFromGroups(data) {
+    const ids = { stop_delivery: null, stop_orders: null };
+    const groups = (data && data.groups) || [];
+    groups.forEach((group) => {
+      (group.operations || []).forEach((op) => {
+        const title = normalizeOpTitle(op.title);
+        Object.keys(STOP_OPERATION_TITLES).forEach((key) => {
+          if (!ids[key] && title === STOP_OPERATION_TITLES[key]) ids[key] = op.id;
+        });
+      });
+    });
+    return ids;
+  }
+
+  // Определяет id операций для текущего проекта: сначала из кэша, при
+  // force = true (или если кэша нет) — запросом operation_groups по любой
+  // точке проекта. Бросает исключение, если операции не нашлись.
+  async function resolveOperationIds(force) {
+    if (!force) {
+      const cached = readCachedOperationIds();
+      if (cached) {
+        operationIds = cached;
+        return operationIds;
+      }
+    }
+
+    const shopId = shops[0] && shops[0].id;
+    if (!shopId) throw new Error('список точек ещё не загружен');
+
+    const res = await fetch(`${API_BASE}/operations/pad/${shopId}/operation_groups`, { credentials: 'include' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+
+    const ids = extractOperationIdsFromGroups(await res.json());
+    if (!ids.stop_delivery || !ids.stop_orders) {
+      throw new Error('в проекте не найдены операции «СТОП Доставка» / «СТОП Приём заказов»');
+    }
+    operationIds = ids;
+    saveCachedOperationIds(ids);
+    return ids;
+  }
 
   // Пауза между запросами при массовом применении. Поднята с 250 до 600 мс:
   // при параллельной обработке сразу нескольких точек бэкенд периодически
@@ -70,6 +154,10 @@
     #bulk-act-toolbar input[type=text] { flex: 1; padding: 7px 10px; border: 1px solid #ddd; border-radius: 6px; min-width: 160px; }
     #bulk-act-toolbar select { padding: 7px 10px; border: 1px solid #ddd; border-radius: 6px; }
     #bulk-act-toolbar button { padding: 7px 12px; border: 1px solid #ddd; border-radius: 6px; background: #f7f7f8; cursor: pointer; }
+    .bulk-act-note {
+      padding: 8px 20px; font-size: 12px; color: #b96a00; background: #fff8e8;
+      border-bottom: 1px solid #f1e4c9;
+    }
     #bulk-act-list { overflow-y: auto; flex: 1; padding: 4px 0; }
     .bulk-act-row {
       display: flex; align-items: center; gap: 8px; padding: 8px 20px;
@@ -149,6 +237,8 @@
   // --- Кнопка запуска: вставляем справа от заголовка "Точки продаж" ---
   let shops = [];
   let overlay = null;
+  // Предупреждение над списком точек (например, «статусы СТОП не получены»).
+  let stopStatusNote = null;
 
   // Показываем кнопку только на странице СПИСКА точек, а не на карточке
   // конкретной точки (там тот же CSS-селектор заголовка, но путь длиннее:
@@ -217,24 +307,31 @@
 
   // Живой статус СТОП Доставка / СТОП Приём заказов для одной точки.
   // true = остановлено, false = работает, null = не удалось определить
-  // (например, у точки нет такой группы операций).
+  // (у точки нет такой группы операций, ошибка запроса и т.п.).
+  // Ошибку больше не проглатываем молча: она возвращается в поле error
+  // и выводится в списке точек, иначе непонятно, почему вместо статуса «—».
   async function fetchShopOperations(id) {
+    if (!operationIds.stop_delivery || !operationIds.stop_orders) {
+      return { stopDelivery: null, stopOrders: null, error: 'операции СТОП не определены' };
+    }
     try {
       const res = await fetch(`${API_BASE}/operations/pad/${id}/operation_groups`, { credentials: 'include' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const data = await res.json();
-      const stopGroup = (data.groups || []).find(g => g.title === null);
-      const ops = stopGroup ? stopGroup.operations : [];
+      // Операции ищем по id во всех группах: группа «СТОП» не всегда
+      // называется одинаково (бывает и title === null).
+      const allOps = (data.groups || []).reduce((acc, g) => acc.concat(g.operations || []), []);
       const isSelected = (opId) => {
-        const op = ops.find(o => o.id === opId);
+        const op = allOps.find(o => o.id === opId);
         return op ? !!op.isSelected : null;
       };
       return {
-        stopDelivery: isSelected(OPERATION_IDS.stop_delivery),
-        stopOrders: isSelected(OPERATION_IDS.stop_orders),
+        stopDelivery: isSelected(operationIds.stop_delivery),
+        stopOrders: isSelected(operationIds.stop_orders),
+        error: null,
       };
     } catch (e) {
-      return { stopDelivery: null, stopOrders: null };
+      return { stopDelivery: null, stopOrders: null, error: e.message };
     }
   }
 
@@ -361,10 +458,11 @@
     return { text: activeStatus || '—', cls: 'bulk-badge-off' };
   }
 
-  function stopBadgeHtml(label, state) {
+  function stopBadgeHtml(label, state, error) {
     if (state === true) return `<span class="bulk-act-badge bulk-badge-stop" title="${label}: остановлено">${label}: СТОП</span>`;
     if (state === false) return `<span class="bulk-act-badge bulk-badge-ok" title="${label}: работает">${label}: ОК</span>`;
-    return `<span class="bulk-act-badge bulk-badge-unknown" title="${label}: не удалось определить">${label}: —</span>`;
+    const reason = error ? ` (${error})` : '';
+    return `<span class="bulk-act-badge bulk-badge-unknown" title="${label}: не удалось определить${reason}">${label}: —</span>`;
   }
 
   function autoCallBadgeHtml(shop) {
@@ -639,15 +737,53 @@
 
     // Живой статус СТОП по каждой точке — отдельные запросы, ограниченные
     // по параллельности, чтобы не заддосить бэкенд списком из полусотни точек.
+    // Сначала нужны id операций СТОП этого проекта (кэш или один запрос).
     list.textContent = 'Загрузка статусов СТОП…';
+    let opIdsError = null;
+    try {
+      await resolveOperationIds(false);
+    } catch (e) {
+      opIdsError = e.message;
+    }
+
+    let statusErrors = await loadStopStatuses();
+
+    // Если статусы не получились ни у одной точки — возможно, в кэше лежат
+    // устаревшие id (конфигурацию операций в проекте поменяли). Перезапрашиваем
+    // id и пробуем ещё раз.
+    if (!opIdsError && shops.length && statusErrors === shops.length) {
+      try {
+        await resolveOperationIds(true);
+        statusErrors = await loadStopStatuses();
+      } catch (e) {
+        opIdsError = e.message;
+      }
+    }
+
+    if (opIdsError) {
+      stopStatusNote = `Не удалось определить операции «СТОП»: ${opIdsError}. Статусы СТОП показаны как «—».`;
+    } else if (statusErrors) {
+      stopStatusNote = `Статусы СТОП не получены у ${statusErrors} из ${shops.length} точек — у них показано «—».`;
+    } else {
+      stopStatusNote = null;
+    }
+
+    renderList();
+    renderTargetOptions(); // список точек мог измениться/появиться — обновляем и селектор источника графика
+  }
+
+  // Статусы СТОП по всем точкам. Возвращает число точек, у которых статус
+  // получить не удалось (для предупреждения над списком).
+  async function loadStopStatuses() {
+    let errors = 0;
     await mapWithConcurrency(shops, 6, async (s) => {
       const ops = await fetchShopOperations(s.id);
       s.stopDelivery = ops.stopDelivery;
       s.stopOrders = ops.stopOrders;
+      s.stopStatusError = ops.error || null;
+      if (ops.error) errors++;
     });
-
-    renderList();
-    renderTargetOptions(); // список точек мог измениться/появиться — обновляем и селектор источника графика
+    return errors;
   }
 
   function renderList() {
@@ -661,7 +797,9 @@
       return true;
     });
 
-    list.innerHTML = filtered.map(s => {
+    const noteHtml = stopStatusNote ? `<div class="bulk-act-note">${stopStatusNote}</div>` : '';
+
+    list.innerHTML = noteHtml + (filtered.map(s => {
       const st = statusLabel(s.activeStatus);
       const checked = selectedIds.has(s.id) ? 'checked' : '';
       const nameHtml = s.legalTitle
@@ -676,15 +814,15 @@
             <span class="name">${nameHtml}</span>
             <span class="city">${cityName(s)}</span>
             <span class="bulk-act-badge ${st.cls}">${st.text}</span>
-            ${stopBadgeHtml('Дост.', s.stopDelivery)}
-            ${stopBadgeHtml('Приём', s.stopOrders)}
+            ${stopBadgeHtml('Дост.', s.stopDelivery, s.stopStatusError)}
+            ${stopBadgeHtml('Приём', s.stopOrders, s.stopStatusError)}
             ${autoCallBadgeHtml(s)}
             <button type="button" class="bulk-act-hist-btn" title="История изменений этой точки (общая для всех, из CRM)">🕘</button>
           </div>
           <div class="bulk-act-row-history"></div>
         </div>
       `;
-    }).join('') || '<div style="padding:20px;color:#888">Ничего не найдено</div>';
+    }).join('') || '<div style="padding:20px;color:#888">Ничего не найдено</div>');
 
     list.querySelectorAll('input[type=checkbox]').forEach(cb => {
       cb.addEventListener('change', updateCount);
@@ -816,16 +954,38 @@
   // СТОП Доставка / СТОП Приём заказов — тот же способ, которым панель
   // управления загрузкой (time-management) переключает эти кнопки.
   // target: 'select' (включить СТОП) | 'unselect' (снять СТОП)
-  async function patchOperation(id, operationId, target) {
-    return fetch(`${API_BASE}/operations/pad/${id}/${operationId}/${target}`, {
+  //
+  // id операции берётся из operationIds (определяются по названию и кэшируются
+  // на проект — см. resolveOperationIds). Если бэкенд ответил 400 с кодом
+  // operation_mode_not_found (id успел устареть), один раз перезапрашиваем id
+  // и повторяем запрос.
+  async function patchOperation(id, action, target) {
+    const send = (opId) => fetch(`${API_BASE}/operations/pad/${id}/${opId}/${target}`, {
       method: 'POST',
       credentials: 'include',
     });
+
+    if (!operationIds[action]) await resolveOperationIds(true); // бросит ошибку, если операции нет
+
+    let res = await send(operationIds[action]);
+    if (res.status === 400 || res.status === 404) {
+      let body = '';
+      try {
+        body = await res.clone().text();
+      } catch (e) {
+        // тело ответа не нужно — решаем по статусу
+      }
+      if (res.status === 404 || /operation_mode_not_found|Не найден режим/i.test(body)) {
+        await resolveOperationIds(true);
+        res = await send(operationIds[action]);
+      }
+    }
+    return res;
   }
 
   async function applyAction(action, id, target) {
     if (action === 'activity') return patchStatus(id, target);
-    return patchOperation(id, OPERATION_IDS[action], target);
+    return patchOperation(id, action, target);
   }
 
   async function applyBulk() {
@@ -837,6 +997,17 @@
     if (action === 'order_assembly' || action === 'delivery_services') return applyShopFieldsBulk(ids, action);
     if (action === 'courier_delay') return applyCourierDelayBulk(ids);
     if (action === 'auto_call') return applyAutoCallBulk(ids);
+
+    // Перед СТОП-действиями убеждаемся, что операция в проекте вообще есть —
+    // иначе вместо пачки красных «HTTP 400» покажем одну понятную ошибку.
+    if ((action === 'stop_delivery' || action === 'stop_orders') && !operationIds[action]) {
+      try {
+        await resolveOperationIds(true);
+      } catch (e) {
+        alert(`Не удалось определить операцию «${actionDef.label}» в этом проекте: ${e.message}`);
+        return;
+      }
+    }
 
     const target = overlay.querySelector('#bulk-act-target').value;
     const targetLabel = actionDef.targets.find(t => t.value === target).label;
