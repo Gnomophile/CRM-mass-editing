@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Starter CRM — массовое управление активностью точек
+// @name         Starter CRM — массовые изменения точек
 // @namespace    starter-crm-bulk-activity
-// @version      2.7
-// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки, время поиска курьера и автовызов курьера — с историей изменений и откатом. v2.7: исправлены СТОП Доставка и СТОП Приём заказов — id операций теперь определяются по названиям на лету и кэшируются на проект (в разных проектах они разные; из-за хардкода в чужом проекте статусы СТОП не определялись, а применение падало с HTTP 400 «Не найден режим работы»), ошибки загрузки статусов больше не скрываются. v2.6: добавлено массовое включение/выключение «Автовызов курьера» (только для точек с Яндекс Доставкой, OneSync или Купером; можно ограничить одним сервисом; при включении зоны автовызова ставятся «Во всех»), статус автовызова виден в списке точек. v2.5: добавлена массовая установка «Через сколько минут искать курьера» (вкладка «Сервисы доставки»). v2.4: добавлено массовое копирование вкладок «Сборка заказа» и «Сервисы доставки» (с точки-источника на выбранные точки); поле «Комментарий для курьера» из копирования намеренно исключено. v2.3: добавлено массовое копирование графика работы (график одной точки-источника → на выбранные точки), с откатом каждой точки к её прежнему графику. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля), увеличена пауза между запросами
+// @version      3.1
+// @description  Массовое управление точками в Starter CRM: активность (Включена / Временно закрыта / Отключена), СТОП Доставка, СТОП Приём заказов, график работы, сборка заказа, сервисы доставки, время поиска курьера, автовызов курьера и слоты предзаказа — с историей изменений и откатом. v3.1: слоты предзаказа можно менять точечно — галочками в шапке выбираются только нужные поля (интервал / шаг / лимит), остальные настройки и режим каждой точки остаются как есть. v3.0: новый интерфейс в тёплой палитре (гайд modal-style-guide) + массовое изменение «Настройки слотов» предзаказа (режим «Общая» / «По способу получения», интервал, шаг между слотами, лимит заказов; при необходимости — включение/выключение самого предзаказа), с откатом к прежним настройкам. v2.7: исправлены СТОП Доставка и СТОП Приём заказов — id операций теперь определяются по названиям на лету и кэшируются на проект (в разных проектах они разные). v2.6: массовое включение/выключение «Автовызов курьера». v2.5: «Через сколько минут искать курьера». v2.4: копирование вкладок «Сборка заказа» и «Сервисы доставки» с точки-источника. v2.3: копирование графика работы. v2.2: исправлен переход из "Отключена" в "Включена"/"Временно закрыта" (status и isClosed — независимые поля).
 // @author       you
 // @match        https://crm.starterapp.ru/*/admin/shops-management/shops*
 // @run-at       document-idle
@@ -122,117 +122,371 @@
   const REQUEST_DELAY_MS = 600;
 
   // --- Стили ---
+  // Тёплая палитра и компоненты — по гайду modal-style-guide (Codex/modal-style-guide):
+  // токены в одном месте, переключатели на CSS-соседях, анимация только transform.
   const style = document.createElement('style');
   style.textContent = `
-    #bulk-act-fab {
-      background: #1a73e8; color: #fff; border: none; border-radius: 8px;
-      padding: 10px 16px; font: 600 14px/1.2 -apple-system, Segoe UI, Roboto, sans-serif;
-      cursor: pointer; white-space: nowrap;
+    /* ===================================================================
+       Токены — тёплая палитра из modal-style-guide (prefix --ba-).
+       Переменные висят на оверлее и на кнопке запуска, чтобы не пачкать
+       страницу CRM (у неё своя палитра и свои --переменные).
+       =================================================================== */
+    #bulk-act-fab, #bulk-act-overlay {
+      --ba-accent: #bd5b34;
+      --ba-accent-hover: #9c4a29;
+      --ba-accent-shadow: rgba(189, 91, 52, .35);
+      --ba-accent-soft-bg: #f3e3da;
+      --ba-accent-soft-border: #e0b89e;
+      --ba-accent-soft-text: #7a3c1e;
+      --ba-bg-page: #fbf9f5;
+      --ba-bg-panel: #fffdfa;
+      --ba-bg-subtle: #f2ede2;
+      --ba-bg-selected: #f8f0e9;
+      --ba-border: #e6dfd0;
+      --ba-border-soft: #ece6d9;
+      --ba-text: #2b2620;
+      --ba-text2: #857e6f;
+      --ba-text3: #a89f8c;
+      --ba-ok: #2f7d4f;
+      --ba-ok-bg: #e3efe4;
+      --ba-warn: #9a6516;
+      --ba-warn-bg: #f6ecd6;
+      --ba-err: #b3261e;
+      --ba-err-bg: #f7e5e2;
     }
-    #bulk-act-fab:hover { background: #1558b0; }
+
+    /* Сброс UA-стилей форм-контролов внутри модалки: без него у button свой
+       padding (1px 6px), а у input/select — свой font-size.
+       :where() даёт нулевую специфичность — иначе сброс по id перебивал бы
+       оформление кнопок, заданное классами. */
+    :where(#bulk-act-overlay, #bulk-act-overlay *) { box-sizing: border-box; }
+    :where(#bulk-act-overlay button) {
+      margin: 0; padding: 0; font: inherit; color: inherit;
+      background: none; border: none; cursor: pointer;
+    }
+    #bulk-act-overlay input, #bulk-act-overlay select { font: inherit; font-size: 13px; color: var(--ba-text); }
+
+    /* --- Кнопка запуска в шапке списка точек --- */
     #bulk-act-fab-wrap {
       position: absolute; right: 0; top: 50%; transform: translateY(-50%);
       display: flex; justify-content: flex-end; align-items: center;
       width: max-content; z-index: 5;
     }
+    #bulk-act-fab {
+      display: inline-flex; align-items: center; gap: 7px;
+      height: 34px; padding: 0 13px; border: none; border-radius: 8px;
+      background: var(--ba-accent); color: #fff;
+      font: 600 13px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      cursor: pointer; white-space: nowrap;
+      box-shadow: 0 2px 8px var(--ba-accent-shadow);
+      transition: background-color .12s;
+    }
+    #bulk-act-fab:hover { background: var(--ba-accent-hover); }
+    #bulk-act-fab svg { width: 15px; height: 15px; display: block; }
+
+    /* --- Оверлей и корпус модалки --- */
     #bulk-act-overlay {
-      position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 99999;
-      display: flex; align-items: center; justify-content: center;
+      position: fixed; inset: 0; background: rgba(23, 20, 14, .5);
+      z-index: 99999; display: flex; align-items: center; justify-content: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 14px; line-height: 1.4; color: var(--ba-text);
+      padding: 16px;
     }
     #bulk-act-modal {
-      background: #fff; width: 780px; max-width: 94vw; max-height: 88vh;
-      border-radius: 10px; display: flex; flex-direction: column;
-      font: 14px/1.4 -apple-system, Segoe UI, Roboto, sans-serif; overflow: hidden;
+      background: var(--ba-bg-page); width: min(1160px, 96vw); height: min(88vh, 960px);
+      border-radius: 14px; box-shadow: 0 24px 70px rgba(0, 0, 0, .28);
+      display: flex; flex-direction: column; overflow: hidden;
     }
-    #bulk-act-modal header {
-      padding: 16px 20px; border-bottom: 1px solid #eee; display: flex;
-      align-items: center; justify-content: space-between;
+
+    /* --- Шапка --- */
+    #bulk-act-header {
+      display: flex; align-items: center; gap: 11px; padding: 13px 18px;
+      background: var(--ba-bg-panel); border-bottom: 1px solid var(--ba-border);
+      flex-shrink: 0;
     }
-    #bulk-act-modal header h2 { font-size: 16px; margin: 0; }
-    #bulk-act-modal header button { background: none; border: none; font-size: 20px; cursor: pointer; color: #888; }
-    #bulk-act-toolbar { padding: 12px 20px; display: flex; gap: 10px; border-bottom: 1px solid #eee; flex-wrap: wrap; }
-    #bulk-act-toolbar input[type=text] { flex: 1; padding: 7px 10px; border: 1px solid #ddd; border-radius: 6px; min-width: 160px; }
-    #bulk-act-toolbar select { padding: 7px 10px; border: 1px solid #ddd; border-radius: 6px; }
-    #bulk-act-toolbar button { padding: 7px 12px; border: 1px solid #ddd; border-radius: 6px; background: #f7f7f8; cursor: pointer; }
+    .bulk-act-brand {
+      width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0;
+      background: var(--ba-accent); color: #fff;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .bulk-act-brand svg { width: 17px; height: 17px; display: block; }
+    #bulk-act-header h2 { font-size: 15.5px; margin: 0; font-weight: 650; color: var(--ba-text); }
+    .bulk-act-proj {
+      font-size: 12px; color: var(--ba-text2); background: var(--ba-bg-subtle);
+      border: 1px solid var(--ba-border-soft); border-radius: 6px; padding: 3px 8px;
+      white-space: nowrap;
+    }
+    .bulk-act-header-spacer { flex: 1; }
+    .bulk-act-icon-btn {
+      width: 32px; height: 32px; border-radius: 8px; flex-shrink: 0;
+      border: 1px solid var(--ba-border); background: var(--ba-bg-panel);
+      color: var(--ba-text2); display: inline-flex; align-items: center; justify-content: center;
+      transition: border-color .12s, color .12s;
+    }
+    .bulk-act-icon-btn:hover { border-color: var(--ba-accent); color: var(--ba-accent); }
+    .bulk-act-icon-btn svg { width: 14px; height: 14px; display: block; }
+
+    /* --- Вкладки --- */
+    #bulk-act-tabs {
+      display: flex; gap: 22px; padding: 0 18px; flex-shrink: 0;
+      background: var(--ba-bg-panel); border-bottom: 1px solid var(--ba-border);
+    }
+    .bulk-act-tab {
+      padding: 11px 0 10px; margin-bottom: -1px; font-size: 13.5px; font-weight: 600;
+      color: var(--ba-text2); border-bottom: 2px solid transparent;
+      transition: color .12s, border-color .12s;
+    }
+    .bulk-act-tab:hover { color: var(--ba-text); }
+    .bulk-act-tab.active { color: var(--ba-accent); border-bottom-color: var(--ba-accent); }
+
+    #bulk-act-tab-shops { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+    /* --- Тулбар над списком --- */
+    #bulk-act-toolbar {
+      display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+      padding: 11px 18px; background: var(--ba-bg-page);
+      border-bottom: 1px solid var(--ba-border-soft); flex-shrink: 0;
+    }
+    .bulk-act-input, .bulk-act-select {
+      height: 34px; padding: 0 11px; border: 1px solid var(--ba-border); border-radius: 8px;
+      background: var(--ba-bg-panel); color: var(--ba-text);
+      outline: none; transition: border-color .12s, box-shadow .12s;
+    }
+    .bulk-act-input:focus, .bulk-act-select:focus {
+      border-color: var(--ba-accent); box-shadow: 0 0 0 3px var(--ba-accent-shadow);
+    }
+    #bulk-act-search { flex: 1 1 220px; min-width: 160px; max-width: 340px; }
+    #bulk-act-city { max-width: 210px; }
+    #bulk-act-action { max-width: 250px; }
+    .bulk-act-toolbar-spacer { flex: 1; }
+    .bulk-act-btn {
+      height: 34px; padding: 0 12px; border: 1px solid var(--ba-border); border-radius: 8px;
+      background: var(--ba-bg-panel); color: var(--ba-text); font-size: 13px; font-weight: 500;
+      white-space: nowrap; transition: border-color .12s, color .12s;
+    }
+    .bulk-act-btn:hover { border-color: var(--ba-accent); color: var(--ba-accent); }
+    .bulk-act-btn-square { width: 34px; padding: 0; display: inline-flex; align-items: center; justify-content: center; color: var(--ba-text2); }
+    .bulk-act-btn-square svg { width: 15px; height: 15px; display: block; }
+    .bulk-act-btn.sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+
+    /* --- Список точек --- */
+    #bulk-act-list { overflow-y: auto; flex: 1; min-height: 0; padding: 2px 0 6px; }
     .bulk-act-note {
-      padding: 8px 20px; font-size: 12px; color: #b96a00; background: #fff8e8;
-      border-bottom: 1px solid #f1e4c9;
+      margin: 8px 18px 4px; padding: 8px 11px; font-size: 12px; line-height: 1.5;
+      color: var(--ba-warn); background: var(--ba-warn-bg);
+      border: 1px solid #eadcc0; border-radius: 8px;
     }
-    #bulk-act-list { overflow-y: auto; flex: 1; padding: 4px 0; }
+    .bulk-act-empty { padding: 34px 18px; text-align: center; color: var(--ba-text3); font-size: 13px; }
     .bulk-act-row {
-      display: flex; align-items: center; gap: 8px; padding: 8px 20px;
-      border-bottom: 1px solid #f2f2f2; cursor: pointer; flex-wrap: wrap;
+      display: flex; align-items: center; gap: 9px; padding: 9px 18px; flex-wrap: wrap;
+      border-bottom: 1px solid var(--ba-border-soft); cursor: pointer;
+      transition: background-color .1s;
     }
-    .bulk-act-row:hover { background: #f7f9fe; }
-    .bulk-act-row .name { flex: 1 1 160px; display: flex; align-items: center; gap: 8px; min-width: 160px; }
-    .bulk-act-row .name .missing-label { color: #c0392b; font-style: italic; }
-    .bulk-act-row .city { color: #888; font-size: 12px; width: 100px; flex-shrink: 0; }
+    .bulk-act-row:hover { background: var(--ba-bg-subtle); }
+    .bulk-act-row-wrap:has(input[type=checkbox]:checked) > .bulk-act-row { background: var(--ba-bg-selected); }
+    .bulk-act-row input[type=checkbox] {
+      width: 16px; height: 16px; margin: 0; flex-shrink: 0;
+      accent-color: var(--ba-accent); cursor: pointer;
+    }
+    .bulk-act-row .name {
+      flex: 1 1 220px; min-width: 150px; display: flex; align-items: center; gap: 8px;
+      font-size: 13.5px; font-weight: 500; color: var(--ba-text);
+    }
+    .bulk-act-row .name .missing-label { color: var(--ba-err); font-style: italic; font-weight: 400; }
+    .bulk-act-row .city {
+      width: 128px; flex-shrink: 0; font-size: 12px; color: var(--ba-text3);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
     .bulk-act-fix-link {
-      font-size: 11px; color: #1a73e8; text-decoration: none; white-space: nowrap;
-      border: 1px solid #1a73e8; border-radius: 999px; padding: 2px 8px;
+      font-size: 11px; font-weight: 600; color: var(--ba-accent); text-decoration: none;
+      background: var(--ba-accent-soft-bg); border: 1px solid var(--ba-accent-soft-border);
+      border-radius: 999px; padding: 2px 7px; white-space: nowrap;
     }
-    .bulk-act-fix-link:hover { background: #eaf1fd; }
+    .bulk-act-fix-link:hover { background: #eed6c8; }
     .bulk-act-hist-btn {
-      border: none; background: none; cursor: pointer; font-size: 14px; padding: 2px 4px;
-      border-radius: 4px; line-height: 1;
+      width: 26px; height: 26px; flex-shrink: 0; border-radius: 6px;
+      color: var(--ba-text3); display: inline-flex; align-items: center; justify-content: center;
     }
-    .bulk-act-hist-btn:hover { background: #e8eefc; }
+    .bulk-act-hist-btn:hover { background: var(--ba-bg-subtle); color: var(--ba-accent); }
+    .bulk-act-hist-btn svg { width: 15px; height: 15px; display: block; }
     .bulk-act-row-history {
-      display: none; font-size: 12px; color: #555; padding: 6px 20px 10px 46px; background: #fafbff;
-      flex-basis: 100%;
+      display: none; flex-basis: 100%; font-size: 12px; line-height: 1.6;
+      color: var(--ba-text2); padding: 8px 18px 12px 43px; background: var(--ba-bg-subtle);
     }
     .bulk-act-row-history.open { display: block; }
-    .bulk-act-row-history div { padding: 2px 0; }
-    .bulk-act-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
-    .bulk-badge-active { background: #e3f7e6; color: #1a8a3d; }
-    .bulk-badge-temp   { background: #fdecd2; color: #b96a00; }
-    .bulk-badge-off    { background: #eee; color: #777; }
-    .bulk-badge-ok      { background: #e3f7e6; color: #1a8a3d; }
-    .bulk-badge-stop    { background: #fdecea; color: #c0392b; }
-    .bulk-badge-unknown { background: #f0f0f0; color: #999; }
-    #bulk-act-footer {
-      padding: 14px 20px; border-top: 1px solid #eee; display: flex;
-      align-items: center; gap: 10px; flex-wrap: wrap;
+    .bulk-act-row-history b { color: var(--ba-text); }
+
+    /* --- Бейджи статусов --- */
+    .bulk-act-badge {
+      font-size: 11px; font-weight: 600; line-height: 1.6; padding: 2px 8px;
+      border-radius: 6px; white-space: nowrap;
     }
-    #bulk-act-footer select { padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; }
-    #bulk-act-footer input[type=number] { width: 150px; padding: 8px 10px; border: 1px solid #ddd; border-radius: 6px; }
+    .bulk-badge-active { background: var(--ba-ok-bg); color: var(--ba-ok); }
+    .bulk-badge-temp { background: var(--ba-warn-bg); color: var(--ba-warn); }
+    .bulk-badge-off { background: var(--ba-bg-subtle); color: var(--ba-text2); }
+    .bulk-badge-ok { background: var(--ba-ok-bg); color: var(--ba-ok); }
+    .bulk-badge-stop { background: var(--ba-err-bg); color: var(--ba-err); }
+    .bulk-badge-unknown { background: var(--ba-bg-subtle); color: var(--ba-text3); }
+
+    /* --- Нижний док: действие + настройки --- */
+    #bulk-act-dock {
+      flex-shrink: 0; display: flex; flex-direction: column; gap: 10px;
+      padding: 12px 18px 14px; background: var(--ba-bg-panel);
+      border-top: 1px solid var(--ba-border);
+      box-shadow: 0 -10px 18px -14px rgba(43, 38, 32, .45);
+    }
+    #bulk-act-panel { display: none; flex-direction: column; gap: 10px; }
+    #bulk-act-panel.open { display: flex; }
+    .bulk-act-panel-box {
+      display: flex; flex-direction: column; gap: 9px;
+      padding: 11px 13px; border: 1px solid var(--ba-border-soft); border-radius: 10px;
+      background: var(--ba-bg-page);
+    }
+    .bulk-act-panel-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+    .bulk-act-panel-title { font-size: 13px; font-weight: 700; color: var(--ba-text); }
+    .bulk-act-panel-sub { font-size: 12px; color: var(--ba-text3); }
+    #bulk-act-dock-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    #bulk-act-count { font-size: 13px; color: var(--ba-text2); }
+    #bulk-act-count b { color: var(--ba-text); }
+    .bulk-act-dock-spacer { flex: 1; }
+    .bulk-act-field { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ba-text2); }
     #bulk-act-apply {
-      background: #1a73e8; color: #fff; border: none; border-radius: 6px;
-      padding: 9px 16px; cursor: pointer; font-weight: 600;
+      height: 36px; padding: 0 18px; border-radius: 8px; border: 1px solid var(--ba-accent);
+      background: var(--ba-accent); color: #fff; font-size: 13px; font-weight: 600;
+      transition: background-color .12s, opacity .12s;
     }
-    #bulk-act-apply:disabled { background: #bbb; cursor: not-allowed; }
-    #bulk-act-count { color: #555; }
+    #bulk-act-apply:hover:not(:disabled) { background: var(--ba-accent-hover); }
+    #bulk-act-apply:disabled { opacity: .45; cursor: not-allowed; }
+
+    /* --- Поля слотов: сетка «подпись + 3 числовых поля» --- */
+    .bulk-act-grid {
+      display: grid; grid-template-columns: 132px repeat(3, minmax(110px, 1fr));
+      gap: 8px 10px; align-items: center;
+    }
+    .bulk-act-gh { font-size: 11.5px; color: var(--ba-text3); }
+    .bulk-act-gh-check {
+      display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+      font-size: 11.5px; color: var(--ba-text2); cursor: pointer;
+      transition: color .12s;
+    }
+    .bulk-act-gh-check:hover { color: var(--ba-text); }
+    .bulk-act-gh-check input {
+      width: 14px; height: 14px; margin: 0; flex-shrink: 0;
+      accent-color: var(--ba-accent); cursor: pointer;
+    }
+    .bulk-act-g-label { font-size: 12.5px; font-weight: 600; color: var(--ba-text); }
+    .bulk-act-num { position: relative; display: flex; align-items: center; min-width: 0; }
+    .bulk-act-num input {
+      width: 100%; height: 34px; padding: 0 42px 0 10px;
+      border: 1px solid var(--ba-border); border-radius: 8px; background: var(--ba-bg-panel);
+      color: var(--ba-text); outline: none; transition: border-color .12s, box-shadow .12s;
+    }
+    .bulk-act-num input:focus { border-color: var(--ba-accent); box-shadow: 0 0 0 3px var(--ba-accent-shadow); }
+    .bulk-act-num input.invalid { border-color: var(--ba-err); }
+    .bulk-act-num input:disabled {
+      background: var(--ba-bg-subtle); border-color: var(--ba-border-soft);
+      color: var(--ba-text3); cursor: not-allowed;
+    }
+    .bulk-act-num input::placeholder { color: var(--ba-text3); }
+    .bulk-act-num .suffix {
+      position: absolute; right: 10px; pointer-events: none;
+      font-size: 11.5px; color: var(--ba-text3);
+    }
+    .bulk-act-num-sm { max-width: 190px; }
+    .bulk-act-line { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .bulk-act-check {
+      display: inline-flex; align-items: center; gap: 7px;
+      font-size: 12.5px; color: var(--ba-text2); cursor: pointer;
+    }
+    .bulk-act-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--ba-accent); cursor: pointer; }
+    .bulk-act-check[hidden] { display: none; }
+    .bulk-act-hint { font-size: 12px; color: var(--ba-text3); }
+    #bulk-act-panel-error {
+      display: none; font-size: 12px; line-height: 1.5; color: var(--ba-err);
+      background: var(--ba-err-bg); border: 1px solid #e9c3bd; border-radius: 8px; padding: 7px 10px;
+    }
+    #bulk-act-panel-error.show { display: block; }
+
+    /* --- Сегментированный переключатель (компонент №3 из гайда) --- */
+    .bulk-act-seg {
+      position: relative; display: inline-flex; flex-shrink: 0;
+      border: 1px solid var(--ba-border); border-radius: 8px; overflow: hidden;
+      background: var(--ba-bg-panel);
+    }
+    .bulk-act-seg input { position: absolute; width: 0; height: 0; opacity: 0; }
+    .bulk-act-seg label {
+      position: relative; overflow: hidden; padding: 6px 12px; font-size: 12.5px;
+      color: var(--ba-text2); cursor: pointer; white-space: nowrap;
+      transition: color .15s;
+    }
+    .bulk-act-seg label + input + label { border-left: 1px solid var(--ba-border); }
+    .bulk-act-seg .seg-fill {
+      position: absolute; inset: 0; background: var(--ba-accent);
+      transform: translateY(-100%); z-index: 1;
+      transition: transform .45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .bulk-act-seg .seg-text { position: relative; z-index: 2; }
+    .bulk-act-seg input:checked + label .seg-fill { transform: translateY(0); }
+    .bulk-act-seg input:checked + label .seg-text { color: #fff; }
+
+    /* --- Лог выполнения --- */
     #bulk-act-log {
-      max-height: 140px; overflow-y: auto; padding: 8px 20px; font-size: 12px;
-      border-top: 1px solid #eee; display: none; background: #fafafa;
+      display: none; max-height: 126px; overflow-y: auto; padding: 8px 18px;
+      font-size: 12px; line-height: 1.6; background: var(--ba-bg-subtle);
+      border-top: 1px solid var(--ba-border-soft);
     }
-    .bulk-log-ok  { color: #1a8a3d; }
-    .bulk-log-err { color: #c0392b; }
-    #bulk-act-tabs { display: flex; gap: 4px; padding: 10px 20px 0; border-bottom: 1px solid #eee; }
-    .bulk-act-tab {
-      padding: 8px 14px; border: none; background: none; cursor: pointer;
-      font-weight: 600; color: #888; border-bottom: 2px solid transparent;
+    #bulk-act-log div { padding: 1px 0; }
+    .bulk-log-ok { color: var(--ba-ok); }
+    .bulk-log-err { color: var(--ba-err); }
+
+    /* --- История и откат --- */
+    #bulk-act-history {
+      overflow-y: auto; flex: 1; min-height: 0; padding: 14px 18px;
+      display: flex; flex-direction: column; gap: 10px;
     }
-    .bulk-act-tab.active { color: #1a73e8; border-bottom-color: #1a73e8; }
-    #bulk-act-tab-shops { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-    #bulk-act-history { overflow-y: auto; flex: 1; padding: 8px 20px; }
-    .bulk-hist-batch { border: 1px solid #eee; border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+    .bulk-hist-batch {
+      background: var(--ba-bg-panel); border: 1px solid var(--ba-border-soft);
+      border-radius: 10px; padding: 11px 13px;
+    }
     .bulk-hist-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-    .bulk-hist-date { color: #888; font-size: 12px; }
-    .bulk-hist-target { font-weight: 600; }
-    .bulk-hist-count { color: #555; font-size: 12px; }
-    .bulk-hist-rolledback { color: #888; font-size: 12px; font-style: italic; }
+    .bulk-hist-date { font-size: 12px; color: var(--ba-text3); }
+    .bulk-hist-target { font-size: 13px; font-weight: 600; color: var(--ba-text); }
+    .bulk-hist-count { font-size: 12px; color: var(--ba-text2); }
+    .bulk-hist-rolledback { font-size: 12px; font-style: italic; color: var(--ba-text3); }
     .bulk-hist-toggle, .bulk-hist-rollback {
-      margin-left: auto; padding: 5px 10px; border: 1px solid #ddd; border-radius: 6px;
-      background: #f7f7f8; cursor: pointer; font-size: 12px;
+      height: 28px; padding: 0 10px; border: 1px solid var(--ba-border); border-radius: 7px;
+      background: var(--ba-bg-panel); color: var(--ba-text2); font-size: 12px; font-weight: 500;
+      transition: border-color .12s, color .12s;
     }
-    .bulk-hist-rollback { border-color: #1a73e8; color: #1a73e8; background: #fff; }
-    .bulk-hist-rollback:disabled { color: #aaa; border-color: #ddd; cursor: not-allowed; }
-    .bulk-hist-items { margin-top: 8px; font-size: 12px; color: #555; display: none; }
-    .bulk-hist-items div { padding: 2px 0; }
-    #bulk-act-history-empty { padding: 30px; text-align: center; color: #888; }
+    .bulk-hist-toggle { margin-left: auto; }
+    .bulk-hist-toggle:hover { border-color: var(--ba-accent); color: var(--ba-accent); }
+    .bulk-hist-rollback { border-color: var(--ba-accent-soft-border); color: var(--ba-accent); }
+    .bulk-hist-rollback:hover:not(:disabled) { border-color: var(--ba-accent); color: var(--ba-accent); }
+    .bulk-hist-rollback:disabled { color: var(--ba-text3); border-color: var(--ba-border); cursor: not-allowed; }
+    .bulk-hist-items { margin-top: 8px; font-size: 12px; line-height: 1.6; color: var(--ba-text2); display: none; }
+    .bulk-hist-items div { padding: 1px 0; }
+    .bulk-hist-log { margin-top: 8px; font-size: 12px; line-height: 1.6; }
+    #bulk-act-history-empty { padding: 44px 18px; text-align: center; color: var(--ba-text3); font-size: 13px; }
+
+    /* --- Скроллбары в тёплой гамме (только webkit) --- */
+    #bulk-act-list::-webkit-scrollbar, #bulk-act-history::-webkit-scrollbar,
+    #bulk-act-log::-webkit-scrollbar, .bulk-act-row-history::-webkit-scrollbar { width: 10px; }
+    #bulk-act-list::-webkit-scrollbar-thumb, #bulk-act-history::-webkit-scrollbar-thumb,
+    #bulk-act-log::-webkit-scrollbar-thumb, .bulk-act-row-history::-webkit-scrollbar-thumb {
+      background: #ded4c2; border-radius: 5px; border: 3px solid transparent; background-clip: content-box;
+    }
   `;
   document.head.appendChild(style);
+
+  // --- Иконки (всегда currentColor, размер задаётся CSS) ---
+  // Источник — Feather-стиль, viewBox по фигуре, чтобы не ловить смещение
+  // на 1px при рендере мельче 24px (см. modal-style-guide/icons.md).
+  const ICON = {
+    bolt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11"/></svg>',
+    close: '<svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M2 2l10 10M12 2L2 12"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+  };
 
   // --- Кнопка запуска: вставляем справа от заголовка "Точки продаж" ---
   let shops = [];
@@ -282,7 +536,7 @@
     const fab = document.createElement('button');
     fab.id = 'bulk-act-fab';
     fab.type = 'button';
-    fab.textContent = '⚡ Массовые изменения';
+    fab.innerHTML = `${ICON.bolt}<span>Массовые изменения</span>`;
     fab.addEventListener('click', openModal);
     wrap.appendChild(fab);
     row.appendChild(wrap);
@@ -495,17 +749,17 @@
   }
 
   // --- Типы массового действия ---
-  // Шесть независимых действий. У активности и обоих "стопов" — свой набор
-  // целевых значений для выпадающего списка внизу модалки (применяются ко
-  // всем отмеченным точкам одинаково). У графика работы, сборки заказа и
-  // сервисов доставки такого набора нет — вместо этого нужно выбрать
-  // КОНКРЕТНУЮ точку-источник, чьи значения будут скопированы на все
-  // отмеченные точки. Флаг isCopySource переключает рендер #bulk-act-target
-  // с обычного списка значений на выбор точки-источника (см.
-  // renderTargetOptions), а applyBulk по нему уходит в отдельную ветку логики
-  // копирования (applyScheduleBulk для графика, applyShopFieldsBulk — для
-  // остальных двух, они используют общий набор полей на точке, см.
-  // ORDER_ASSEMBLY_FIELDS / DELIVERY_SERVICES_FIELDS).
+  // У активности и обоих "стопов" — свой набор целевых значений для селекта
+  // внизу модалки (применяются ко всем отмеченным точкам одинаково). У графика
+  // работы, сборки заказа и сервисов доставки такого набора нет — вместо этого
+  // нужно выбрать КОНКРЕТНУЮ точку-источник, чьи значения будут скопированы на
+  // все отмеченные точки. Флаг isCopySource включает блок «Точка-источник»
+  // (#bulk-act-source, см. renderActionControls), а applyBulk по нему уходит в
+  // отдельную ветку логики копирования (applyScheduleBulk для графика,
+  // applyShopFieldsBulk — для остальных двух, они используют общий набор полей
+  // на точке, см. ORDER_ASSEMBLY_FIELDS / DELIVERY_SERVICES_FIELDS).
+  // Числовые/сервисные/редакторные действия помечены isNumber, hasServiceFilter
+  // и hasPreorderEditor — для них в доке показывается своя панель настроек.
   const ACTIONS = {
     activity: {
       label: 'Активность точки',
@@ -546,7 +800,7 @@
     // «Через сколько минут искать курьера» (вкладка «Сервисы доставки»).
     // Значение вводится числом вручную (#bulk-act-number), а не выбирается из
     // списка; пустое поле = очистить (тогда CRM ищет курьера через время
-    // готовки). См. renderTargetOptions / applyCourierDelayBulk.
+    // готовки). См. renderActionControls / applyCourierDelayBulk.
     courier_delay: {
       label: 'Время поиска курьера',
       isNumber: true,
@@ -561,6 +815,15 @@
         { value: 'on', label: 'Включить' },
         { value: 'off', label: 'Выключить' },
       ],
+    },
+    // «Настройка слотов» предзаказа (вкладка «Предзаказ» карточки точки) —
+    // единственное действие не с фиксированным набором значений, а с целым
+    // редактором: режим (общий / по способу получения) + интервал, шаг и лимит
+    // заказов. Редактор рендерит renderPreorderEditor, применение —
+    // applyPreorderBulk. Полезное поле точки: preorderSlots.
+    preorder_slots: {
+      label: 'Слоты предзаказа',
+      hasPreorderEditor: true,
     },
   };
 
@@ -605,50 +868,138 @@
     return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  // --- Модалка ---
+  // Внешний вид — по гайду modal-style-guide: тёплая палитра, акцент терракота,
+  // один док действий внизу, настройки действия выезжают над ним.
+  const PREORDER_METHOD_LABELS = {
+    default: 'Все способы',
+    courier: 'Доставка',
+    pickup: 'Самовывоз',
+    indoor: 'Зал',
+  };
+  const PREORDER_PER_KEYS = ['courier', 'pickup', 'indoor'];
+
+  // Поля «Настройки слотов» в CRM: Интервал / Шаг между слотами / Заказов на слот.
+  // accuracy = Интервал, step = Шаг, orderLimit = лимит заказов (null — без лимита).
+  const PREORDER_FIELDS = [
+    { key: 'accuracy', label: 'Интервал', unit: 'мин', min: 0, step: 5 },
+    { key: 'step', label: 'Шаг между слотами', unit: 'мин', min: 10, step: 5 },
+    { key: 'orderLimit', label: 'Заказов на слот', unit: 'зак.', min: 1, step: 1 },
+  ];
+  const PREORDER_DEFAULTS = { accuracy: '15', step: '15', orderLimit: '5' };
+
+  // Значения редактора храним отдельно от DOM, чтобы они не терялись при
+  // переключении режима слотов (редактор перерисовывается целиком).
+  let preorderState = null;
+
+  function createPreorderState() {
+    const common = { ...PREORDER_DEFAULTS };
+    const per = {};
+    PREORDER_PER_KEYS.forEach((k) => { per[k] = { ...common }; });
+    return {
+      // keep — «ничего не менять, править только отмеченные поля»
+      mode: 'keep',
+      common,
+      per,
+      perTouched: false,
+      // Какие поля записывать в режиме keep. Галочки в шапке таблицы.
+      fields: { accuracy: true, step: true, orderLimit: true },
+      preorder: 'keep',
+      closed: false,
+    };
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, (c) => (
+      { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+    ));
+  }
+
   async function openModal() {
+    if (overlay) return;
     overlay = document.createElement('div');
     overlay.id = 'bulk-act-overlay';
     overlay.innerHTML = `
       <div id="bulk-act-modal">
-        <header>
-          <h2>Массовое управление активностью — ${PROJECT}</h2>
-          <button id="bulk-act-close">✕</button>
-        </header>
+        <div id="bulk-act-header">
+          <span class="bulk-act-brand">${ICON.bolt}</span>
+          <h2>Массовые изменения</h2>
+          <span class="bulk-act-proj">${escapeHtml(PROJECT)}</span>
+          <span class="bulk-act-header-spacer"></span>
+          <button id="bulk-act-close" class="bulk-act-icon-btn" type="button" title="Закрыть">${ICON.close}</button>
+        </div>
         <div id="bulk-act-tabs">
-          <button class="bulk-act-tab active" data-tab="shops">Точки</button>
-          <button class="bulk-act-tab" data-tab="history">История / Откат</button>
+          <button class="bulk-act-tab active" type="button" data-tab="shops">Точки и действия</button>
+          <button class="bulk-act-tab" type="button" data-tab="history">История и откат</button>
         </div>
         <div id="bulk-act-tab-shops">
           <div id="bulk-act-toolbar">
-            <select id="bulk-act-city"><option value="">Все города</option></select>
-            <span style="flex:1"></span>
-            <button id="bulk-act-select-all">Выбрать все видимые</button>
-            <button id="bulk-act-select-none">Снять выбор</button>
-            <button id="bulk-act-refresh">↻ Обновить</button>
+            <input id="bulk-act-search" class="bulk-act-input" type="text" placeholder="Поиск по названию или городу">
+            <select id="bulk-act-city" class="bulk-act-select"><option value="">Все города</option></select>
+            <span class="bulk-act-toolbar-spacer"></span>
+            <button id="bulk-act-select-all" class="bulk-act-btn" type="button">Выбрать видимые</button>
+            <button id="bulk-act-select-none" class="bulk-act-btn" type="button">Снять выбор</button>
+            <button id="bulk-act-refresh" class="bulk-act-btn bulk-act-btn-square" type="button" title="Обновить список точек">${ICON.refresh}</button>
           </div>
           <div id="bulk-act-list">Загрузка…</div>
           <div id="bulk-act-log"></div>
-          <div id="bulk-act-footer">
-            <span id="bulk-act-count">Выбрано: 0</span>
-            <span style="flex:1"></span>
-            <span>Действие:</span>
-            <select id="bulk-act-action">
-              <option value="activity">Активность точки</option>
-              <option value="stop_delivery">СТОП Доставка</option>
-              <option value="stop_orders">СТОП Приём заказов</option>
-              <option value="schedule">График работы</option>
-              <option value="order_assembly">Сборка заказа</option>
-              <option value="delivery_services">Сервисы доставки</option>
-              <option value="courier_delay">Время поиска курьера</option>
-              <option value="auto_call">Автовызов курьера</option>
-            </select>
-            <select id="bulk-act-service" style="display:none" title="К точкам какого сервиса доставки применять">
-              <option value="">Все сервисы с автовызовом</option>
-              ${Object.entries(AUTO_CALL_SERVICES).map(([v, l]) => `<option value="${v}">Только ${l}</option>`).join('')}
-            </select>
-            <select id="bulk-act-target"></select>
-            <input type="number" id="bulk-act-number" min="0" step="1" placeholder="мин (пусто = очистить)" style="display:none">
-            <button id="bulk-act-apply" disabled>Применить</button>
+          <div id="bulk-act-dock">
+            <div id="bulk-act-panel">
+              <div class="bulk-act-panel-box" id="bulk-act-panel-source" style="display:none">
+                <div class="bulk-act-panel-head">
+                  <span class="bulk-act-panel-title">Точка-источник</span>
+                  <span class="bulk-act-panel-sub">значения этой точки скопируются на выбранные</span>
+                </div>
+                <select id="bulk-act-source" class="bulk-act-select"></select>
+              </div>
+              <div class="bulk-act-panel-box" id="bulk-act-panel-number" style="display:none">
+                <div class="bulk-act-panel-head">
+                  <span class="bulk-act-panel-title">Через сколько минут искать курьера</span>
+                  <span class="bulk-act-panel-sub">пустое поле — очистить (искать через время готовки)</span>
+                </div>
+                <span class="bulk-act-num bulk-act-num-sm">
+                  <input type="number" id="bulk-act-number" min="0" step="1" placeholder="например, 15">
+                  <span class="suffix">мин</span>
+                </span>
+              </div>
+              <div class="bulk-act-panel-box" id="bulk-act-panel-service" style="display:none">
+                <div class="bulk-act-panel-head">
+                  <span class="bulk-act-panel-title">Сервис доставки</span>
+                  <span class="bulk-act-panel-sub">у точек с другим сервисом автовызова нет — они пропускаются</span>
+                </div>
+                <select id="bulk-act-service" class="bulk-act-select">
+                  <option value="">Все сервисы с автовызовом</option>
+                  ${Object.entries(AUTO_CALL_SERVICES).map(([v, l]) => `<option value="${v}">Только ${l}</option>`).join('')}
+                </select>
+              </div>
+              <div class="bulk-act-panel-box" id="bulk-act-panel-preorder" style="display:none">
+                <div class="bulk-act-panel-head">
+                  <span class="bulk-act-panel-title">Слоты предзаказа</span>
+                  <span class="bulk-act-panel-sub">точка → «Предзаказ» → «Настройка слотов»</span>
+                </div>
+                <div id="bulk-act-preorder-body" style="display:flex;flex-direction:column;gap:9px"></div>
+                <div id="bulk-act-panel-error"></div>
+              </div>
+            </div>
+            <div id="bulk-act-dock-row">
+              <span id="bulk-act-count">Выбрано: 0</span>
+              <span class="bulk-act-dock-spacer"></span>
+              <label class="bulk-act-field">Действие
+                <select id="bulk-act-action" class="bulk-act-select">
+                  <option value="activity">Активность точки</option>
+                  <option value="stop_delivery">СТОП Доставка</option>
+                  <option value="stop_orders">СТОП Приём заказов</option>
+                  <option value="schedule">График работы</option>
+                  <option value="order_assembly">Сборка заказа</option>
+                  <option value="delivery_services">Сервисы доставки</option>
+                  <option value="courier_delay">Время поиска курьера</option>
+                  <option value="auto_call">Автовызов курьера</option>
+                  <option value="preorder_slots">Слоты предзаказа</option>
+                </select>
+              </label>
+              <select id="bulk-act-target" class="bulk-act-select"></select>
+              <button id="bulk-act-apply" type="button" disabled>Применить</button>
+            </div>
           </div>
         </div>
         <div id="bulk-act-history" style="display:none"></div>
@@ -663,40 +1014,397 @@
     overlay.querySelector('#bulk-act-close').onclick = closeModal;
     overlay.addEventListener('click', (e) => { if (e.target === overlay) closeModal(); });
     overlay.querySelector('#bulk-act-city').addEventListener('change', renderList);
-    overlay.querySelector('#bulk-act-select-all').onclick = () => toggleVisible(true);
-    overlay.querySelector('#bulk-act-select-none').onclick = () => toggleVisible(false);
+    overlay.querySelector('#bulk-act-search').addEventListener('input', renderList);
+    overlay.querySelector('#bulk-act-select-all').onclick = () => selectVisible(true);
+    overlay.querySelector('#bulk-act-select-none').onclick = () => selectVisible(false);
     overlay.querySelector('#bulk-act-refresh').onclick = loadShops;
     overlay.querySelector('#bulk-act-apply').onclick = applyBulk;
-    overlay.querySelector('#bulk-act-action').addEventListener('change', renderTargetOptions);
-    renderTargetOptions();
+    overlay.querySelector('#bulk-act-action').addEventListener('change', renderActionControls);
 
+    // Редактор слотов перерисовывается целиком при смене режима, поэтому
+    // события ловим на постоянном контейнере, а не на самих полях.
+    const preorderBody = overlay.querySelector('#bulk-act-preorder-body');
+    preorderBody.addEventListener('change', onPreorderChange);
+    preorderBody.addEventListener('input', (e) => {
+      if (e.target.closest('.bulk-act-num')) e.target.classList.remove('invalid');
+      hidePanelError();
+    });
+
+    renderActionControls();
     await loadShops();
   }
 
-  function renderTargetOptions() {
+  // Показывает ровно те контролы, которые нужны выбранному действию:
+  // селект целевого значения / точку-источник / число / сервис / редактор слотов.
+  function renderActionControls() {
     const action = overlay.querySelector('#bulk-act-action').value;
+    const def = ACTIONS[action];
+
     const targetSelect = overlay.querySelector('#bulk-act-target');
-    const prevValue = targetSelect.value; // сохраняем выбор при перерисовке (например, после ↻ Обновить)
-
-    // Для числового действия вместо выпадающего списка показываем поле ввода
-    const numberInput = overlay.querySelector('#bulk-act-number');
-    const isNumber = !!ACTIONS[action].isNumber;
-    targetSelect.style.display = isNumber ? 'none' : '';
-    numberInput.style.display = isNumber ? '' : 'none';
-    overlay.querySelector('#bulk-act-service').style.display = ACTIONS[action].hasServiceFilter ? '' : 'none';
-    if (isNumber) return;
-
-    if (ACTIONS[action].isCopySource) {
-      const sorted = [...shops].sort((a, b) => shopTitle(a).localeCompare(shopTitle(b), 'ru'));
-      targetSelect.innerHTML = '<option value="">— точка-источник —</option>' +
-        sorted.map(s => `<option value="${s.id}">${s.legalTitle || ('#' + s.id)}</option>`).join('');
-    } else {
-      targetSelect.innerHTML = ACTIONS[action].targets
+    targetSelect.style.display = def.targets ? '' : 'none';
+    if (def.targets) {
+      const prev = targetSelect.value;
+      targetSelect.innerHTML = def.targets
         .map(t => `<option value="${t.value}">${t.label}</option>`)
         .join('');
+      if ([...targetSelect.options].some(o => o.value === prev)) targetSelect.value = prev;
     }
 
-    if ([...targetSelect.options].some(o => o.value === prevValue)) targetSelect.value = prevValue;
+    const showBox = (id, on) => { overlay.querySelector('#' + id).style.display = on ? '' : 'none'; };
+    showBox('bulk-act-panel-source', !!def.isCopySource);
+    showBox('bulk-act-panel-number', !!def.isNumber);
+    showBox('bulk-act-panel-service', !!def.hasServiceFilter);
+    showBox('bulk-act-panel-preorder', action === 'preorder_slots');
+
+    const panelOpen = !!(def.isCopySource || def.isNumber || def.hasServiceFilter || action === 'preorder_slots');
+    overlay.querySelector('#bulk-act-panel').classList.toggle('open', panelOpen);
+
+    if (def.isCopySource) fillSourceSelect();
+    if (action === 'preorder_slots') renderPreorderEditor();
+    hidePanelError();
+  }
+
+  // Точка-источник для копирования графика / сборки / сервисов доставки.
+  function fillSourceSelect() {
+    const sel = overlay.querySelector('#bulk-act-source');
+    const prev = sel.value;
+    const sorted = [...shops].sort((a, b) => shopTitle(a).localeCompare(shopTitle(b), 'ru'));
+    sel.innerHTML = '<option value="">— выберите точку-источник —</option>' +
+      sorted.map(s => `<option value="${s.id}">${escapeHtml(shopTitle(s) || ('#' + s.id))}</option>`).join('');
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+  }
+
+  // --- Редактор слотов предзаказа ---
+  // Три режима: «Не менять» (по умолчанию) — правим только отмеченные поля,
+  // остальное у каждой точки остаётся как есть; «Общая» и «По способу
+  // получения» — меняют саму структуру слотов и записывают все поля.
+  function renderPreorderEditor() {
+    if (!preorderState) preorderState = createPreorderState();
+    const st = preorderState;
+    const body = overlay.querySelector('#bulk-act-preorder-body');
+    if (!body) return;
+
+    const isKeep = st.mode === 'keep';
+    const methodKeys = st.mode === 'per' ? PREORDER_PER_KEYS : ['default'];
+
+    const rows = methodKeys.map((key) => {
+      const values = key === 'default' ? st.common : st.per[key];
+      const fields = PREORDER_FIELDS.map((f) => {
+        const disabled = isKeep && !st.fields[f.key];
+        return `
+        <span class="bulk-act-num">
+          <input type="number" inputmode="numeric" data-method="${key}" data-slot="${f.key}"
+                 min="${f.min}" step="${f.step}" value="${escapeHtml(values[f.key] ?? '')}"
+                 placeholder="${f.key === 'orderLimit' ? 'без лимита' : ''}" ${disabled ? 'disabled' : ''}>
+          <span class="suffix">${f.unit}</span>
+        </span>`;
+      }).join('');
+      const rowLabel = isKeep ? 'Значение' : PREORDER_METHOD_LABELS[key];
+      return `<div class="bulk-act-grid"><span class="bulk-act-g-label">${rowLabel}</span>${fields}</div>`;
+    }).join('');
+
+    const head = `<div class="bulk-act-grid"><span></span>${
+      PREORDER_FIELDS.map((f) => (isKeep
+        ? `<label class="bulk-act-gh-check" title="Записывать это поле">
+             <input type="checkbox" data-field="${f.key}" ${st.fields[f.key] ? 'checked' : ''}>
+             <span>${f.label}</span>
+           </label>`
+        : `<span class="bulk-act-gh">${f.label}</span>`)).join('')
+    }</div>`;
+
+    const modeLine = `
+      <div class="bulk-act-line">
+        <span class="bulk-act-g-label">Режим слотов</span>
+        <span class="bulk-act-seg">
+          <input type="radio" name="bulk-act-mode" id="bulk-act-mode-keep" value="keep" ${st.mode === 'keep' ? 'checked' : ''}>
+          <label for="bulk-act-mode-keep"><span class="seg-fill"></span><span class="seg-text">Не менять</span></label>
+          <input type="radio" name="bulk-act-mode" id="bulk-act-mode-common" value="common" ${st.mode === 'common' ? 'checked' : ''}>
+          <label for="bulk-act-mode-common"><span class="seg-fill"></span><span class="seg-text">Общая</span></label>
+          <input type="radio" name="bulk-act-mode" id="bulk-act-mode-per" value="per" ${st.mode === 'per' ? 'checked' : ''}>
+          <label for="bulk-act-mode-per"><span class="seg-fill"></span><span class="seg-text">По способу получения</span></label>
+        </span>
+      </div>`;
+
+    const preorderLine = `
+      <div class="bulk-act-line">
+        <span class="bulk-act-g-label">Можно делать предзаказ</span>
+        <span class="bulk-act-seg">
+          <input type="radio" name="bulk-act-preorder" id="bulk-act-preorder-keep" value="keep" ${st.preorder === 'keep' ? 'checked' : ''}>
+          <label for="bulk-act-preorder-keep"><span class="seg-fill"></span><span class="seg-text">Не менять</span></label>
+          <input type="radio" name="bulk-act-preorder" id="bulk-act-preorder-on" value="on" ${st.preorder === 'on' ? 'checked' : ''}>
+          <label for="bulk-act-preorder-on"><span class="seg-fill"></span><span class="seg-text">Включить</span></label>
+          <input type="radio" name="bulk-act-preorder" id="bulk-act-preorder-off" value="off" ${st.preorder === 'off' ? 'checked' : ''}>
+          <label for="bulk-act-preorder-off"><span class="seg-fill"></span><span class="seg-text">Выключить</span></label>
+        </span>
+        <label class="bulk-act-check" ${st.preorder === 'on' ? '' : 'hidden'}>
+          <input type="checkbox" id="bulk-act-preorder-closed" ${st.closed ? 'checked' : ''}> в нерабочее время точки
+        </label>
+      </div>`;
+
+    const hints = (isKeep
+      ? [
+        'Пишутся только отмеченные поля — остальные настройки и режим у каждой точки остаются как есть. Интервал 0 — точное время, пустой лимит — без ограничений.',
+        'В режиме «по способу получения» значение применяется ко всем трём способам.',
+        st.preorder === 'keep' ? 'Если у точки предзаказ выключен, слоты сохранятся, но гости их не увидят.' : '',
+      ]
+      : [
+        `Смена режима записывает все поля.${st.mode === 'per' ? ' Слоты задаются отдельно для каждого способа.' : ''}`,
+        'Интервал 0 — точное время, пустой лимит — без ограничений.',
+        st.preorder === 'keep' ? 'Если у точки предзаказ выключен, слоты сохранятся, но гости их не увидят.' : '',
+      ]).filter(Boolean);
+
+    body.innerHTML = `
+      ${modeLine}
+      ${head}
+      ${rows}
+      ${hints.map((h) => `<div class="bulk-act-hint">${h}</div>`).join('')}
+      ${preorderLine}
+    `;
+  }
+
+  // Переносит значения из полей в состояние (перед перерисовкой редактора).
+  function readPreorderInputs() {
+    const st = preorderState;
+    if (!st) return;
+    overlay.querySelectorAll('#bulk-act-preorder-body input[data-slot]').forEach((input) => {
+      const key = input.dataset.method;
+      const bucket = key === 'default' ? st.common : st.per[key];
+      if (!bucket) return;
+      bucket[input.dataset.slot] = input.value.trim();
+      if (key !== 'default') st.perTouched = true;
+    });
+  }
+
+  function onPreorderChange(e) {
+    const t = e.target;
+    if (!preorderState) return;
+
+    if (t.dataset && t.dataset.field) {
+      readPreorderInputs();
+      preorderState.fields[t.dataset.field] = t.checked;
+      hidePanelError();
+      renderPreorderEditor();
+      return;
+    }
+    if (t.name === 'bulk-act-mode') {
+      readPreorderInputs();
+      const nextMode = t.value;
+      // Переход в «по способу получения» — подставляем значения из строки
+      // «Значение», чтобы не набирать то же самое три раза.
+      if (nextMode === 'per' && !preorderState.perTouched) {
+        PREORDER_PER_KEYS.forEach((k) => { preorderState.per[k] = { ...preorderState.common }; });
+      }
+      preorderState.mode = nextMode;
+      hidePanelError();
+      renderPreorderEditor();
+      return;
+    }
+    if (t.name === 'bulk-act-preorder') {
+      readPreorderInputs();
+      preorderState.preorder = t.value;
+      renderPreorderEditor();
+      return;
+    }
+    if (t.id === 'bulk-act-preorder-closed') {
+      preorderState.closed = t.checked;
+    }
+  }
+
+  function showPanelError(message) {
+    const box = overlay.querySelector('#bulk-act-panel-error');
+    if (!box) return;
+    box.textContent = message;
+    box.classList.add('show');
+  }
+
+  function hidePanelError() {
+    const box = overlay.querySelector('#bulk-act-panel-error');
+    if (!box) return;
+    box.classList.remove('show');
+    box.textContent = '';
+  }
+
+  // Проверка значений по правилам самой CRM: интервал — 0 (точное время) или
+  // от 10 мин кратно 5; шаг — от 10 мин кратно 5; лимит — от 5 заказов в общем
+  // режиме и от 1 в режиме «по способу получения», пусто — без ограничений.
+  // fields — какие поля проверять; в режиме «не менять» проверяются только они.
+  function validateSlotSet(raw, mode, fields) {
+    const check = fields || { accuracy: true, step: true, orderLimit: true };
+    const out = {};
+
+    if (check.accuracy) {
+      const accuracyText = String(raw.accuracy ?? '').trim();
+      if (!/^\d+$/.test(accuracyText)) throw new Error('«Интервал» — целое число минут: 0 или от 10 кратно 5.');
+      const accuracy = Number(accuracyText);
+      if (accuracy !== 0 && (accuracy < 10 || accuracy % 5 !== 0)) {
+        throw new Error('«Интервал» — 0 (точное время) или от 10 минут и кратно 5.');
+      }
+      out.accuracy = accuracy;
+    }
+
+    if (check.step) {
+      const stepText = String(raw.step ?? '').trim();
+      if (!/^\d+$/.test(stepText)) throw new Error('«Шаг между слотами» — целое число минут.');
+      const step = Number(stepText);
+      if (step < 10 || step % 5 !== 0) throw new Error('«Шаг между слотами» — от 10 минут и кратно 5.');
+      out.step = step;
+    }
+
+    if (check.orderLimit) {
+      const limitText = String(raw.orderLimit ?? '').trim();
+      let orderLimit = null;
+      if (limitText !== '') {
+        if (!/^\d+$/.test(limitText)) throw new Error('«Заказов на слот» — целое число или пусто (без ограничений).');
+        orderLimit = Number(limitText);
+        const minOrders = mode === 'common' ? 5 : 1;
+        if (orderLimit < minOrders) throw new Error(`«Заказов на слот» — не менее ${minOrders}.`);
+      }
+      out.orderLimit = orderLimit;
+    }
+    return out;
+  }
+
+  // Собирает проверенную конфигурацию слотов из состояния редактора.
+  function readPreorderConfig() {
+    if (!preorderState) preorderState = createPreorderState();
+    readPreorderInputs();
+    const st = preorderState;
+
+    if (st.mode === 'keep') {
+      if (!st.fields.accuracy && !st.fields.step && !st.fields.orderLimit) {
+        throw new Error('Отметь хотя бы одно поле, которое нужно изменить.');
+      }
+      let values;
+      try {
+        values = validateSlotSet(st.common, 'keep', st.fields);
+      } catch (e) {
+        markInvalidSlotFields(['default']);
+        throw e;
+      }
+      return {
+        mode: 'keep',
+        fields: { ...st.fields },
+        values,
+        preorder: st.preorder,
+        closed: st.closed,
+      };
+    }
+
+    if (st.mode === 'common') {
+      let values;
+      try {
+        values = validateSlotSet(st.common, 'common');
+      } catch (e) {
+        markInvalidSlotFields(['default']);
+        throw e;
+      }
+      return { mode: 'common', values: { default: values }, preorder: st.preorder, closed: st.closed };
+    }
+
+    const values = {};
+    const invalid = [];
+    let firstError = null;
+    PREORDER_PER_KEYS.forEach((k) => {
+      try {
+        values[k] = validateSlotSet(st.per[k], 'per');
+      } catch (e) {
+        invalid.push(k);
+        if (!firstError) firstError = `${PREORDER_METHOD_LABELS[k]}: ${e.message}`;
+      }
+    });
+    if (invalid.length) {
+      markInvalidSlotFields(invalid);
+      throw new Error(firstError);
+    }
+    return { mode: 'per', values, preorder: st.preorder, closed: st.closed };
+  }
+
+  // Подсвечивает поля способа, значения которого не прошли проверку.
+  function markInvalidSlotFields(methods) {
+    overlay.querySelectorAll('#bulk-act-preorder-body input[data-slot]').forEach((input) => {
+      input.classList.toggle('invalid', methods.includes(input.dataset.method));
+    });
+  }
+
+  // Частичное изменение: дописываем только отмеченные поля в ту структуру
+  // слотов, которая уже есть у точки (общий режим или по способам).
+  // Исходный объект копируется целиком, поэтому незнакомые/служебные ключи
+  // (например, isSlotsByDeliveryTypeEqual) не теряются.
+  // Возвращает null, если у точки нет настроек слотов — тогда нужен режим.
+  function mergeSlotsForKeep(current, fields, values) {
+    if (!current) return null;
+    const cur = normalizeSlots(current);
+    const hasPer = PREORDER_PER_KEYS.some((k) => !!cur[k]);
+    if (!cur.setDefault && !hasPer) return null;
+
+    const applySet = (set) => ({
+      accuracy: fields.accuracy ? values.accuracy : (set ? set.accuracy : null),
+      step: fields.step ? values.step : (set ? set.step : null),
+      orderLimit: fields.orderLimit ? values.orderLimit : (set ? set.orderLimit : null),
+    });
+
+    const out = { ...current };
+    if (cur.setDefault) {
+      out.setDefault = true;
+      out.default = applySet(cur.default);
+    } else {
+      out.setDefault = false;
+      out.default = null;
+      PREORDER_PER_KEYS.forEach((k) => {
+        out[k] = cur[k] ? applySet(cur[k]) : null;
+      });
+    }
+    return out;
+  }
+
+  // Тело preorderSlots в том виде, в каком его отправляет сама CRM:
+  // «Общая» — один объект default + setDefault: true; «по способу» — null в
+  // default и по объекту на courier / pickup / indoor.
+  function buildPreorderPayload(cfg) {
+    if (cfg.mode === 'common') {
+      return { default: { ...cfg.values.default }, setDefault: true };
+    }
+    return {
+      default: null,
+      courier: { ...cfg.values.courier },
+      pickup: { ...cfg.values.pickup },
+      indoor: { ...cfg.values.indoor },
+      setDefault: false,
+    };
+  }
+
+  function describeSlotsSet(set) {
+    const acc = set.accuracy === 0 ? 'точное время' : `${set.accuracy} мин`;
+    const limit = set.orderLimit == null ? '∞' : set.orderLimit;
+    return `интервал ${acc}, шаг ${set.step} мин, лимит ${limit}`;
+  }
+
+  function describeFieldValue(field, value) {
+    if (value == null) return 'без лимита';
+    if (field.key === 'accuracy' && value === 0) return 'точное время';
+    return `${value} ${field.unit}`;
+  }
+
+  function describePreorderConfig(cfg) {
+    let details;
+    if (cfg.mode === 'keep') {
+      const parts = PREORDER_FIELDS
+        .filter((f) => cfg.fields[f.key])
+        .map((f) => `${f.label.toLowerCase()} ${describeFieldValue(f, cfg.values[f.key])}`);
+      details = `режим не менять — ${parts.join(', ')}`;
+    } else if (cfg.mode === 'common') {
+      details = `общая — ${describeSlotsSet(cfg.values.default)}`;
+    } else {
+      details = `по способу получения — ${PREORDER_PER_KEYS
+        .map((k) => `${PREORDER_METHOD_LABELS[k].toLowerCase()} ${describeSlotsSet(cfg.values[k])}`)
+        .join('; ')}`;
+    }
+    const preorderText = cfg.preorder === 'keep'
+      ? ''
+      : cfg.preorder === 'on'
+        ? `; предзаказ вкл${cfg.closed ? ' (в т.ч. в нерабочее время)' : ''}`
+        : '; предзаказ выкл';
+    return `${details}${preorderText}`;
   }
 
   function closeModal() {
@@ -768,8 +1476,14 @@
       stopStatusNote = null;
     }
 
+    // Точки могли удалить/добавить между обновлениями — выкидываем из выбора
+    // те id, которых в новом списке уже нет.
+    [...selectedShopIds].forEach((id) => {
+      if (!shops.some((s) => s.id === id)) selectedShopIds.delete(id);
+    });
+
     renderList();
-    renderTargetOptions(); // список точек мог измениться/появиться — обновляем и селектор источника графика
+    renderActionControls(); // список точек мог измениться — обновляем и точку-источник
   }
 
   // Статусы СТОП по всем точкам. Возвращает число точек, у которых статус
@@ -786,24 +1500,35 @@
     return errors;
   }
 
+  // Точки, отфильтрованные поиском и городом — то, что реально видно в списке.
+  function getFilteredShops() {
+    const city = overlay.querySelector('#bulk-act-city').value;
+    const query = (overlay.querySelector('#bulk-act-search').value || '').trim().toLowerCase();
+    return shops.filter((s) => {
+      if (city && String(s.cityId) !== city) return false;
+      if (!query) return true;
+      const hay = `${shopTitle(s)} ${cityName(s)} ${s.street || ''}`.toLowerCase();
+      return hay.includes(query);
+    });
+  }
+
   function renderList() {
     const list = overlay.querySelector('#bulk-act-list');
-    const cityFilter = overlay.querySelector('#bulk-act-city').value; // строка с cityId либо ''
+    const filtered = getFilteredShops();
 
-    const selectedIds = new Set(getSelectedIds());
+    const noteHtml = stopStatusNote ? `<div class="bulk-act-note">${escapeHtml(stopStatusNote)}</div>` : '';
 
-    const filtered = shops.filter(s => {
-      if (cityFilter && String(s.cityId) !== cityFilter) return false;
-      return true;
-    });
+    if (!filtered.length) {
+      list.innerHTML = noteHtml + '<div class="bulk-act-empty">Точки не найдены</div>';
+      updateCount();
+      return;
+    }
 
-    const noteHtml = stopStatusNote ? `<div class="bulk-act-note">${stopStatusNote}</div>` : '';
-
-    list.innerHTML = noteHtml + (filtered.map(s => {
+    list.innerHTML = noteHtml + filtered.map((s) => {
       const st = statusLabel(s.activeStatus);
-      const checked = selectedIds.has(s.id) ? 'checked' : '';
+      const checked = selectedShopIds.has(s.id) ? 'checked' : '';
       const nameHtml = s.legalTitle
-        ? s.legalTitle
+        ? escapeHtml(s.legalTitle)
         : `<span class="missing-label">Без названия (#${s.id})</span>` +
           `<a class="bulk-act-fix-link" href="${shopEditUrl(s)}" target="_blank" rel="noopener" ` +
           `title="Открыть настройки этой точки, чтобы задать название">заполнить →</a>`;
@@ -812,20 +1537,25 @@
           <div class="bulk-act-row">
             <input type="checkbox" data-id="${s.id}" ${checked}>
             <span class="name">${nameHtml}</span>
-            <span class="city">${cityName(s)}</span>
+            <span class="city">${escapeHtml(cityName(s))}</span>
             <span class="bulk-act-badge ${st.cls}">${st.text}</span>
             ${stopBadgeHtml('Дост.', s.stopDelivery, s.stopStatusError)}
             ${stopBadgeHtml('Приём', s.stopOrders, s.stopStatusError)}
             ${autoCallBadgeHtml(s)}
-            <button type="button" class="bulk-act-hist-btn" title="История изменений этой точки (общая для всех, из CRM)">🕘</button>
+            <button type="button" class="bulk-act-hist-btn" title="История изменений этой точки (из CRM)">${ICON.clock}</button>
           </div>
           <div class="bulk-act-row-history"></div>
         </div>
       `;
-    }).join('') || '<div style="padding:20px;color:#888">Ничего не найдено</div>');
+    }).join('');
 
     list.querySelectorAll('input[type=checkbox]').forEach(cb => {
-      cb.addEventListener('change', updateCount);
+      cb.addEventListener('change', () => {
+        const id = Number(cb.dataset.id);
+        if (cb.checked) selectedShopIds.add(id);
+        else selectedShopIds.delete(id);
+        updateCount();
+      });
     });
     list.querySelectorAll('.bulk-act-row').forEach(row => {
       row.addEventListener('click', (e) => {
@@ -898,21 +1628,29 @@
     }
   }
 
+  // Выбранные точки — в Set, а не в DOM: список фильтруется поиском/городом,
+  // и раньше при перерисовке выбранные «за кадром» точки молча терялись.
+  const selectedShopIds = new Set();
+
   function getSelectedIds() {
-    if (!overlay) return [];
-    return [...overlay.querySelectorAll('#bulk-act-list input[type=checkbox]:checked')]
-      .map(cb => Number(cb.dataset.id));
+    return [...selectedShopIds];
   }
 
-  function toggleVisible(state) {
-    overlay.querySelectorAll('#bulk-act-list input[type=checkbox]').forEach(cb => { cb.checked = state; });
-    updateCount();
+  function selectVisible(state) {
+    if (!state) selectedShopIds.clear();
+    if (state) getFilteredShops().forEach((s) => selectedShopIds.add(s.id));
+    renderList();
   }
 
   function updateCount() {
-    const n = getSelectedIds().length;
-    overlay.querySelector('#bulk-act-count').textContent = `Выбрано: ${n}`;
-    overlay.querySelector('#bulk-act-apply').disabled = n === 0;
+    const n = selectedShopIds.size;
+    const total = shops.length;
+    const countEl = overlay.querySelector('#bulk-act-count');
+    if (countEl) {
+      countEl.innerHTML = total ? `Выбрано: <b>${n}</b> из <b>${total}</b>` : 'Выбрано: 0';
+    }
+    const apply = overlay.querySelector('#bulk-act-apply');
+    if (apply) apply.disabled = n === 0;
   }
 
   // Активность точки — тот же способ, которым сама CRM переключает статус.
@@ -997,6 +1735,7 @@
     if (action === 'order_assembly' || action === 'delivery_services') return applyShopFieldsBulk(ids, action);
     if (action === 'courier_delay') return applyCourierDelayBulk(ids);
     if (action === 'auto_call') return applyAutoCallBulk(ids);
+    if (action === 'preorder_slots') return applyPreorderBulk(ids);
 
     // Перед СТОП-действиями убеждаемся, что операция в проекте вообще есть —
     // иначе вместо пачки красных «HTTP 400» покажем одну понятную ошибку.
@@ -1100,9 +1839,9 @@
   //     только расписание, а не статус закрытия;
   //  б) сохранить её прежний график в истории для отката.
   async function applyScheduleBulk(ids) {
-    const sourceSelect = overlay.querySelector('#bulk-act-target');
+    const sourceSelect = overlay.querySelector('#bulk-act-source');
     const sourceId = Number(sourceSelect.value);
-    if (!sourceId) { alert('Выберите точку-источник графика в списке справа от действия'); return; }
+    if (!sourceId) { alert('Выберите точку-источник графика в блоке «Точка-источник»'); return; }
 
     const targetIds = ids.filter(id => id !== sourceId);
     if (!targetIds.length) {
@@ -1195,9 +1934,9 @@
   // остальные вкладки точки-получателя остаются нетронутыми.
   async function applyShopFieldsBulk(ids, actionKey) {
     const actionDef = ACTIONS[actionKey];
-    const sourceSelect = overlay.querySelector('#bulk-act-target');
+    const sourceSelect = overlay.querySelector('#bulk-act-source');
     const sourceId = Number(sourceSelect.value);
-    if (!sourceId) { alert('Выберите точку-источник в списке справа от действия'); return; }
+    if (!sourceId) { alert('Выберите точку-источник в блоке «Точка-источник»'); return; }
 
     const targetIds = ids.filter(id => id !== sourceId);
     if (!targetIds.length) {
@@ -1474,6 +2213,183 @@
     overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
   }
 
+  // --- Массовое изменение слотов предзаказа ---
+  // Структура preorderSlots (сверено с бандлом CRM, компонент «Настройка слотов»):
+  //   режим «Общая»          → { setDefault: true,  default: {accuracy, step, orderLimit} }
+  //   режим «По способу»     → { setDefault: false, default: null,
+  //                              courier: {...}, pickup: {...}, indoor: {...} }
+  // accuracy = Интервал, step = Шаг между слотами, orderLimit = лимит заказов
+  // (null — без ограничений). courier = Доставка, pickup = Самовывоз, indoor = Зал.
+  // Пишется тем же PUT /shop/{id}, которым сохраняет карточка точки, поэтому
+  // прежние настройки можно вернуть откатом из истории.
+  function normalizeSlots(slots) {
+    const pick = (obj) => (obj
+      ? { accuracy: obj.accuracy ?? null, step: obj.step ?? null, orderLimit: obj.orderLimit ?? null }
+      : null);
+    if (!slots) return { setDefault: false, default: null, courier: null, pickup: null, indoor: null };
+    if (slots.setDefault) {
+      return { setDefault: true, default: pick(slots.default), courier: null, pickup: null, indoor: null };
+    }
+    return {
+      setDefault: false,
+      default: null,
+      courier: pick(slots.courier),
+      pickup: pick(slots.pickup),
+      indoor: pick(slots.indoor),
+    };
+  }
+
+  // Текущие настройки точки словами — для лога и для истории отката.
+  function describeShopSlots(shop) {
+    const slots = normalizeSlots(shop.preorderSlots);
+    const fmt = (set) => (set ? describeSlotsSet(set) : 'не задано');
+    const slotsText = slots.setDefault
+      ? fmt(slots.default)
+      : PREORDER_PER_KEYS.map((k) => `${PREORDER_METHOD_LABELS[k].toLowerCase()}: ${fmt(slots[k])}`).join('; ');
+    const preorderText = shop.isPreorderAvailable
+      ? `предзаказ вкл${shop.closedShopPreorderEnabled ? ' (в нерабочее время)' : ''}`
+      : 'предзаказ выкл';
+    return `${preorderText}; слоты — ${slotsText}`;
+  }
+
+  async function applyPreorderBulk(ids) {
+    let cfg;
+    try {
+      cfg = readPreorderConfig();
+    } catch (e) {
+      showPanelError(e.message);
+      return;
+    }
+    hidePanelError();
+
+    const summary = describePreorderConfig(cfg);
+    const preorderMode = cfg.preorder; // keep | on | off
+
+    const preorderNote = preorderMode === 'on'
+      ? `\nПредзаказ будет включён${cfg.closed ? ' (в том числе в нерабочее время точки)' : ''}.`
+      : preorderMode === 'off'
+        ? '\nПредзаказ будет выключен у выбранных точек.'
+        : '';
+
+    if (!confirm(`Слоты предзаказа: ${summary}${preorderNote}\n\nПрименить к ${ids.length} точкам(и)? Прежние настройки сохранятся в истории, их можно будет откатить.`)) return;
+
+    const log = overlay.querySelector('#bulk-act-log');
+    log.style.display = 'block';
+    log.innerHTML = '';
+    overlay.querySelector('#bulk-act-apply').disabled = true;
+
+    const addLine = (text, cls) => {
+      const line = document.createElement('div');
+      line.className = cls;
+      line.textContent = text;
+      log.appendChild(line);
+      log.scrollTop = log.scrollHeight;
+    };
+
+    const changedItems = [];
+    let skipped = 0;
+
+    for (const id of ids) {
+      const shop = shops.find((s) => s.id === id);
+      const name = shop ? (shop.legalTitle || `#${id} (без названия)`) : id;
+
+      try {
+        const before = await fetchShopFull(id);
+
+        // В режиме «не менять» структура слотов у каждой точки своя, поэтому
+        // итоговый preorderSlots собирается на основе текущих значений точки.
+        const payload = cfg.mode === 'keep'
+          ? mergeSlotsForKeep(before.preorderSlots, cfg.fields, cfg.values)
+          : buildPreorderPayload(cfg);
+
+        if (!payload) {
+          addLine(`— ${name}: нет настроек слотов — выбери режим «Общая» или «По способу получения»`, 'bulk-log-err');
+          skipped += 1;
+          continue;
+        }
+
+        // В общем режиме CRM не даёт поставить лимит меньше 5 — проверяем это
+        // на точке, потому что в режиме «не менять» её режим заранее неизвестен.
+        if (cfg.mode === 'keep' && cfg.fields.orderLimit
+          && payload.setDefault && payload.default && payload.default.orderLimit != null
+          && payload.default.orderLimit < 5) {
+          addLine(`✗ ${name}: у точки общий режим, лимит должен быть не меньше 5`, 'bulk-log-err');
+          skipped += 1;
+          continue;
+        }
+
+        // Если у точки уже ровно то, что задаём, — не пишем её зря.
+        const slotsEqual = JSON.stringify(normalizeSlots(before.preorderSlots)) === JSON.stringify(normalizeSlots(payload));
+        const preorderEqual = preorderMode === 'keep'
+          ? true
+          : !!before.isPreorderAvailable === (preorderMode === 'on');
+        const closedEqual = preorderMode !== 'on'
+          ? true
+          : !!before.closedShopPreorderEnabled === !!cfg.closed;
+        if (slotsEqual && preorderEqual && closedEqual) {
+          addLine(`= ${name}: уже так`, 'bulk-log-ok');
+          skipped += 1;
+          continue;
+        }
+
+        const prevValue = {
+          preorderSlots: before.preorderSlots ?? null,
+          isPreorderAvailable: before.isPreorderAvailable ?? null,
+          closedShopPreorderEnabled: before.closedShopPreorderEnabled ?? null,
+        };
+        const prevLabel = describeShopSlots(before);
+
+        const body = buildShopFormBody(before);
+        body.preorderSlots = payload;
+        if (preorderMode === 'on') {
+          body.isPreorderAvailable = true;
+          body.closedShopPreorderEnabled = !!cfg.closed;
+        } else if (preorderMode === 'off') {
+          body.isPreorderAvailable = false;
+          body.closedShopPreorderEnabled = false;
+        }
+
+        await new Promise((r) => setTimeout(r, 150)); // пауза между GET и PUT, как в остальных действиях
+        const res = await putShopFull(id, body);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+
+        addLine(
+          body.isPreorderAvailable
+            ? `✓ ${name}`
+            : `✓ ${name}: слоты записаны, но предзаказ у точки выключен — гости их не увидят`,
+          'bulk-log-ok',
+        );
+        changedItems.push({ id, name, prevValue, prevLabel });
+      } catch (e) {
+        addLine(`✗ ${name}: ${e.message}`, 'bulk-log-err');
+      }
+      await new Promise((r) => setTimeout(r, REQUEST_DELAY_MS));
+    }
+
+    if (changedItems.length) {
+      const history = loadHistory();
+      history.push({
+        ts: Date.now(),
+        kind: 'preorder_slots',
+        actionLabel: ACTIONS.preorder_slots.label,
+        target: cfg.mode,
+        targetLabel: summary,
+        items: changedItems,
+        rolledBack: false,
+      });
+      saveHistory(history);
+    }
+
+    const done = document.createElement('div');
+    done.style.marginTop = '6px';
+    done.style.fontWeight = '600';
+    done.textContent = `Готово${skipped ? `. Без изменений: ${skipped}` : ''}. Обновляю список…`;
+    log.appendChild(done);
+
+    await loadShops();
+    overlay.querySelector('#bulk-act-apply').disabled = getSelectedIds().length === 0;
+  }
+
   function renderHistory() {
     const box = overlay.querySelector('#bulk-act-history');
     const history = loadHistory();
@@ -1487,14 +2403,14 @@
       <div class="bulk-hist-batch" data-ts="${batch.ts}">
         <div class="bulk-hist-head">
           <span class="bulk-hist-date">${formatDate(batch.ts)}</span>
-          <span class="bulk-hist-target">${batch.actionLabel} → ${batch.targetLabel}</span>
+          <span class="bulk-hist-target">${escapeHtml(batch.actionLabel)} → ${escapeHtml(batch.targetLabel)}</span>
           <span class="bulk-hist-count">${batch.items.length} точек(и)</span>
           ${batch.rolledBack ? '<span class="bulk-hist-rolledback">откачено</span>' : ''}
           <button class="bulk-hist-toggle" type="button">Показать точки</button>
           <button class="bulk-hist-rollback" type="button" ${batch.rolledBack ? 'disabled' : ''}>Откатить</button>
         </div>
         <div class="bulk-hist-items">
-          ${batch.items.map(it => `<div>${it.name}: было «${it.prevLabel}» → стало «${batch.targetLabel}»</div>`).join('')}
+          ${batch.items.map(it => `<div>${escapeHtml(it.name)}: было «${escapeHtml(it.prevLabel)}» → стало «${escapeHtml(batch.targetLabel)}»</div>`).join('')}
         </div>
         <div class="bulk-hist-log" style="display:none"></div>
       </div>
@@ -1535,7 +2451,7 @@
           // тот же PATCH .../schedule напрямую, в обход applyAction/ACTIONS.
           res = await patchShopSchedule(item.id, item.prevValue, item.isClosedAtChange);
           okText = `✓ ${item.name} → график восстановлен`;
-        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services' || batch.kind === 'courier_delay' || batch.kind === 'auto_call') {
+        } else if (batch.kind === 'order_assembly' || batch.kind === 'delivery_services' || batch.kind === 'courier_delay' || batch.kind === 'auto_call' || batch.kind === 'preorder_slots') {
           // Прежние значения — подмножество полей объекта точки. Берём
           // ТЕКУЩИЙ полный набор (мог измениться другими правками с момента
           // копирования) и поверх него подставляем сохранённые старые
@@ -1543,6 +2459,14 @@
           const current = await fetchShopFull(item.id);
           const body = buildShopFormBody(current);
           Object.assign(body, item.prevValue);
+          // У точки могло не быть настроек слотов вообще (preorderSlots: null).
+          // null в PUT не отправляем: пишем ту же «пустую» структуру, которую
+          // в этом случае сохраняет сама карточка точки.
+          if (batch.kind === 'preorder_slots' && (body.preorderSlots === null || body.preorderSlots === undefined)) {
+            body.preorderSlots = {
+              default: null, courier: null, pickup: null, indoor: null, setDefault: false,
+            };
+          }
           res = await putShopFull(item.id, body);
           okText = `✓ ${item.name} → прежние значения восстановлены`;
         } else {
